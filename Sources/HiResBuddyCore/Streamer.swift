@@ -22,6 +22,10 @@ public struct StreamStats: Sendable {
     public var discardedFrames: Int
     /// The same audio in seconds (each discard at the rate it was captured at).
     public var discardedSeconds: Double = 0
+    /// The part of `discardedFrames` that was lost to the listener: everything but what was drained while the sink
+    /// had suspended the stream (nothing plays then anyway). What the panel shows as «Выброшено».
+    public var lostFrames: Int = 0
+    public var lostSeconds: Double = 0
     /// The codec being streamed.
     public var codec: CodecKind = .ldac
     /// For the status line: «LDAC», «aptX HD».
@@ -67,8 +71,9 @@ public extension PCMSource {
     func onFailure(_ handler: @escaping @MainActor (any Error) -> Void) {}
 }
 
-/// Makes the encoder for a codec, rate and (LDAC) quality; injectable for tests.
-typealias CodecFactory = (CodecKind, LDACSampleRate, LDACQuality) throws -> any AudioCodec
+/// Makes the encoder for a codec, rate, (LDAC) quality and transport MTU (bytes per media packet, RTP header
+/// included; see `Streamer.encoderMTU`); injectable for tests.
+typealias CodecFactory = (CodecKind, LDACSampleRate, LDACQuality, Int) throws -> any AudioCodec
 
 /// Sets up Sony's ABR on an LDAC encoder for Auto; injectable for tests (a throwing one forces the fallback).
 typealias ABRFactory = @Sendable (LDACEncoder) throws -> LDACABR
@@ -166,12 +171,30 @@ public final class Streamer {
     private var activity: NSObjectProtocol?
     /// Why the Streamer ended the stream itself; nil otherwise.
     private var failure: Error?
+    /// The MTU the engine's encoder was made for (`encoderMTU`); re-checked against the transport at every Streaming.
+    private var encoderMTU = Streamer.defaultMTU
+    /// A transport MTU too small for LDAC was logged once.
+    private var loggedSmallMTU = false
+
+    /// The packet size encoders use while the transport's MTU is unknown: LDAC's minimum (one 2-DH5 packet).
+    static let defaultMTU = 679
+
+    /// The MTU to size `codec`'s packets for on a transport whose outgoing MTU is `transportMTU` (0 = unknown:
+    /// `defaultMTU`). aptX HD fills it: (mtu − 12) / 6 codewords. LDAC cannot go below 679 (libldac refuses a
+    /// smaller MTU and always packs at most 661 bytes, the 2-DH5 payload), so a smaller transport MTU still gets 679.
+    static func encoderMTU(transportMTU: UInt16, codec: CodecKind) -> Int {
+        guard transportMTU > 0 else { return defaultMTU }
+        switch codec {
+        case .aptxHD: return Int(transportMTU)
+        case .ldac: return max(defaultMTU, Int(transportMTU))
+        }
+    }
     private let log = Logger(subsystem: "HiResBuddy", category: "stream")
 
     public convenience init(session: HBAVDTPSession, codec: CodecKind = .ldac, sampleRate: LDACSampleRate,
                             quality: LDACQuality) {
         self.init(session: session, codec: codec, sampleRate: sampleRate, quality: quality,
-                  makeCodec: { try $0.makeEncoder(sampleRate: $1, quality: $2) })
+                  makeCodec: { try $0.makeEncoder(sampleRate: $1, quality: $2, mtu: $3) })
     }
 
     init(session: HBAVDTPSession, codec: CodecKind = .ldac, sampleRate: LDACSampleRate, quality: LDACQuality,
@@ -196,7 +219,8 @@ public final class Streamer {
     public func start(source: PCMSource) throws {
         guard self.source == nil else { return }
         let startQuality = qualityMode == .auto ? LDACQuality.hq : quality
-        let engine = StreamEngine(encoder: try makeCodec(codec, sampleRate, startQuality), quality: quality,
+        encoderMTU = Self.encoderMTU(transportMTU: session.transportMTU, codec: codec)
+        let engine = StreamEngine(encoder: try makeCodec(codec, sampleRate, startQuality, encoderMTU), quality: quality,
                                   sampleRate: sampleRate.rawValue, makeLinkSampler: makeLinkSampler,
                                   makeABR: makeABR)
         engine.sinkDelayMs = Int(session.sinkDelayTenthsMs / 10)
@@ -297,9 +321,11 @@ public final class Streamer {
         guard kind != currentKind || target.rawValue != currentRate else { return true }
         let newCodec = kind != currentKind
         let encoder: any AudioCodec
+        // The current transport's MTU; a reopen brings a new transport, re-checked at its Streaming.
+        let mtu = Self.encoderMTU(transportMTU: session.transportMTU, codec: kind)
         do {
             let q = newCodec ? (qualityMode == .auto ? LDACQuality.hq : quality) : currentQuality
-            encoder = try makeCodec(kind, target, q)
+            encoder = try makeCodec(kind, target, q, mtu)
         } catch {
             fail(StreamFailure.encoderFailed(error))
             return true
@@ -316,9 +342,34 @@ public final class Streamer {
         // The session pauses us (Suspended) and resumes us (Streaming); pausing here already keeps old packets from
         // reaching the sink after SUSPEND/CLOSE, and new ones from going out before it is renegotiated.
         engine.queue.sync { engine.switchEncoder(encoder, sampleRate: target.rawValue) }
+        encoderMTU = mtu
         if !session.reconfiguring { engine.queue.sync { engine.setPaused(false) } }   // nothing to renegotiate
         stats.sampleRate = target.rawValue
         stats.codec = kind
+        return true
+    }
+
+    /// Remakes the engine's encoder (same codec, rate and quality) when the transport's MTU calls for another packet
+    /// size than the one it was made for: at every Streaming, since the transport (and so its MTU) is only known
+    /// after OPEN and changes on a reopen. YES when the encoder was replaced (the engine is then paused).
+    @discardableResult
+    private func fitEncoderToTransport(_ engine: StreamEngine) -> Bool {
+        let (kind, hz, q) = engine.queue.sync { (engine.codecKind, engine.sampleRate, engine.currentQuality) }
+        let transportMTU = session.transportMTU
+        if kind == .ldac, transportMTU > 0, Int(transportMTU) < Self.defaultMTU, !loggedSmallMTU {
+            loggedSmallMTU = true
+            log.error("transport MTU \(transportMTU) is below LDAC's minimum \(Self.defaultMTU): packets may not fit")
+        }
+        let mtu = Self.encoderMTU(transportMTU: transportMTU, codec: kind)
+        guard mtu != encoderMTU, let rate = LDACSampleRate(rawValue: hz) else { return false }
+        let encoder: any AudioCodec
+        do { encoder = try makeCodec(kind, rate, q, mtu) } catch {
+            log.error("cannot size \(kind.displayName, privacy: .public) for MTU \(mtu): \(String(describing: error), privacy: .public); keeping \(self.encoderMTU)")
+            return false
+        }
+        log.info("transport MTU \(transportMTU): \(kind.displayName, privacy: .public) packets sized for \(mtu) bytes")
+        engine.queue.sync { engine.switchEncoder(encoder, sampleRate: hz) }
+        encoderMTU = mtu
         return true
     }
 
@@ -336,10 +387,15 @@ public final class Streamer {
             if engine.isRunning {
                 // back from Suspended; a reconfigure's reopen fallback brings a new transport
                 let fd = session.transportFD
+                fitEncoderToTransport(engine)
                 engine.queue.sync { engine.resume(fd: fd) }
                 applyIfNeeded()   // a rate or codec change that came while the session was busy
             } else {
-                engine.queue.sync { engine.start(fd: session.transportFD) }
+                let refitted = fitEncoderToTransport(engine)
+                engine.queue.sync {
+                    engine.start(fd: session.transportFD)
+                    if refitted { engine.setPaused(false) }   // the switch paused it
+                }
                 let ring = engine.input
                 source.onFailure { [weak self] error in self?.fail(StreamFailure.sourceFailed(error)) }
                 source.start { block in ring.write(block) }   // drained by the engine's send timer
@@ -475,6 +531,8 @@ final class StreamEngine: @unchecked Sendable {
     private var loggedEncodeError = false
     private var discardedFrames = 0
     private var discardedSeconds = 0.0
+    private var lostFrames = 0
+    private var lostSeconds = 0.0
     private var failingSince: Double?   // first of the current run of failed writes
     private var windowBytes = 0
     private var windowStart = 0.0
@@ -488,8 +546,13 @@ final class StreamEngine: @unchecked Sendable {
     private var abr: LDACABR?
     private var abrDepth = ABRQueueDepth()
     /// No ABR decision before this — the pre-roll and 1 s after its burst goes out, at every (re)start — except on a
-    /// pacer drop.
+    /// pacer drop. ABR still sees every sample (`enabled: false`): libldac wants its Proc every interval.
     private var abrWarmUntil = -Double.infinity
+    /// After a pacer drop: the highest quality ABR may use until `dropCeilingUntil` — one step below the quality that
+    /// was playing when the drop came. Sony's cadence alone climbs back to the quality that dropped within seconds.
+    private var dropCeiling: LDACQuality?
+    private var dropCeilingUntil = -Double.infinity
+    static let dropCeilingSeconds = 60.0
     private let makeABR: ABRFactory
     /// Set while the quality mode is `.auto` and ABR is not available (not LDAC's encoder, or ABR failed to set up).
     private var autoQuality: AutoQualityController?
@@ -672,6 +735,8 @@ final class StreamEngine: @unchecked Sendable {
         case .manual(let q):
             autoQuality = nil
             abr = nil
+            dropCeiling = nil
+            dropCeilingUntil = -.infinity
             setQuality(q)
         }
     }
@@ -693,15 +758,37 @@ final class StreamEngine: @unchecked Sendable {
         setQuality(q)
     }
 
-    /// One ABR step on a link sample. During the warm-up after a (re)start the depth only updates the baselines —
-    /// the pre-roll goes out as a burst — unless the sample shows a pacer drop.
+    /// One ABR step on a link sample. During the warm-up after a (re)start ABR only records the depth (`enabled:
+    /// false`) — the pre-roll goes out as a burst — unless the sample shows a pacer drop.
+    ///
+    /// A pacer drop also sets a ceiling one step below the quality that was playing, for `dropCeilingSeconds`
+    /// (a later drop renews it, never raising it). At the ceiling a sample with nothing queued is only recorded
+    /// (ABR could only step up on it); should ABR still end up above the ceiling, the quality is put back to it.
     private func runABR(_ abr: LDACABR, _ s: LinkSample) {
         let depth = abrDepth.depth(for: s)
-        guard s.at >= abrWarmUntil || abrDepth.lastSampleDropped else { return }
         let before = currentQuality
-        guard let q = abr.process(txQueueDepth: depth, enabled: true) else { return }
-        storedQuality = q
-        log.info("auto quality (ABR): \(String(describing: before), privacy: .public) → \(String(describing: q), privacy: .public) (TX depth \(depth): overdue \(s.overduePackets), backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), sink delay \(s.sinkDelayMs) ms)")
+        if abrDepth.lastSampleDropped {
+            var ceiling = before.ladderStepDown
+            if let held = dropCeiling, s.at < dropCeilingUntil, held.ladderIndex > ceiling.ladderIndex { ceiling = held }
+            dropCeiling = ceiling
+            dropCeilingUntil = s.at + Self.dropCeilingSeconds
+            log.info("auto quality (ABR): pacer drop at \(String(describing: before), privacy: .public): at most \(String(describing: ceiling), privacy: .public) for \(Int(Self.dropCeilingSeconds)) s")
+        } else if dropCeiling != nil, s.at >= dropCeilingUntil {
+            dropCeiling = nil
+            log.info("auto quality (ABR): drop ceiling lifted")
+        }
+        let warming = s.at < abrWarmUntil && !abrDepth.lastSampleDropped
+        let atCeiling = dropCeiling.map { before.ladderIndex <= $0.ladderIndex } ?? false
+        let enabled = !warming && !(atCeiling && depth == 0)
+        if let q = abr.process(txQueueDepth: depth, enabled: enabled) {
+            storedQuality = q
+            log.info("auto quality (ABR): \(String(describing: before), privacy: .public) → \(String(describing: q), privacy: .public) (TX depth \(depth): overdue \(s.overduePackets), backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), sink delay \(s.sinkDelayMs) ms)")
+        }
+        if let ceiling = dropCeiling, currentQuality.ladderIndex < ceiling.ladderIndex {
+            let above = currentQuality
+            setQuality(ceiling)
+            log.info("auto quality (ABR): \(String(describing: above), privacy: .public) → \(String(describing: ceiling), privacy: .public) (held at the drop ceiling)")
+        }
     }
 
     /// Packets queued here that the pacer wanted out more than `overdueGrace` ago (0 before the first send).
@@ -784,10 +871,16 @@ final class StreamEngine: @unchecked Sendable {
         queuedFrames = 0
     }
 
-    /// Counts audio thrown away, in PCM frames per channel at the current rate.
-    private func discard(pcmFrames: Int) {
+    /// Counts audio thrown away, in PCM frames per channel at the current rate. `lost` false: drained while the
+    /// sink had suspended the stream — counted as discarded only (nothing plays then anyway).
+    private func discard(pcmFrames: Int, lost: Bool = true) {
+        let seconds = Double(pcmFrames) / Double(sampleRate)
         discardedFrames += pcmFrames
-        discardedSeconds += Double(pcmFrames) / Double(sampleRate)
+        discardedSeconds += seconds
+        if lost {
+            lostFrames += pcmFrames
+            lostSeconds += seconds
+        }
     }
 
     /// Moves everything the source has delivered so far into the encoder; while paused it is discarded unencoded.
@@ -796,7 +889,7 @@ final class StreamEngine: @unchecked Sendable {
             let n = drainBuffer.withUnsafeMutableBufferPointer { input.read(into: $0) }
             if n == 0 { return }
             if paused {
-                discard(pcmFrames: n / 2)
+                discard(pcmFrames: n / 2, lost: false)
                 continue
             }
             drainBuffer.withUnsafeBufferPointer { ingest(UnsafeBufferPointer(rebasing: $0[0..<n])) }
@@ -892,6 +985,8 @@ final class StreamEngine: @unchecked Sendable {
             inputOverflows: input.overflows,
             discardedFrames: discardedFrames,
             discardedSeconds: discardedSeconds,
+            lostFrames: lostFrames,
+            lostSeconds: lostSeconds,
             codec: encoder.kind,
             nominalBitrateKbps: encoder.nominalBitrateKbps,
             autoQuality: isAutoQualityActive,
@@ -908,4 +1003,11 @@ final class StreamEngine: @unchecked Sendable {
         t.resume()
         return t
     }
+}
+
+extension LDACQuality {
+    /// Position on libldac's ladder, best first: hq 0, sq 1, q0 2, q1 3, mq 4.
+    var ladderIndex: Int { Self.allCases.firstIndex(of: self) ?? 0 }
+    /// One step towards connection on the ladder (mq stays mq).
+    var ladderStepDown: LDACQuality { Self.allCases[min(ladderIndex + 1, Self.allCases.count - 1)] }
 }

@@ -1,3 +1,4 @@
+import AptXEncoder
 import BTStream
 import Foundation
 import XCTest
@@ -145,7 +146,7 @@ final class StreamerTests: XCTestCase {
     func testSuspendedStreamDiscardsInputWithoutEncoding() throws {
         let h = try Harness()
         let spy = SpyEncoder()
-        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { _, _, _ in spy })
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { _, _, _, _ in spy })
         var reports: [StreamStats] = []
         streamer.onStats = { reports.append($0) }
         try streamer.start(source: SineSource(rate: 48000, seconds: 4, preroll: 0))
@@ -159,6 +160,8 @@ final class StreamerTests: XCTestCase {
         _ = h.reader.finish()
         guard let last = reports.last else { return XCTFail("no stats") }
         XCTAssertGreaterThan(last.discardedFrames, 30_000, "about 1 s at 48 kHz drained and discarded")
+        XCTAssertLessThan(last.lostFrames, last.discardedFrames - 30_000,
+                          "what was drained while the sink had suspended is not counted as lost")
         XCTAssertEqual(last.inputOverflows, 0)
     }
 
@@ -357,7 +360,7 @@ final class StreamerTests: XCTestCase {
         nonisolated(unsafe) var startQuality: LDACQuality?
         // the fallback controller (ABR could not be set up); ABR on a congested link: testAutoUsesABRForLDAC
         let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .sq,
-                                makeCodec: { _, rate, q in startQuality = q; return try LDACEncoder(sampleRate: rate, quality: q) },
+                                makeCodec: { _, rate, q, _ in startQuality = q; return try LDACEncoder(sampleRate: rate, quality: q) },
                                 makeLinkSampler: Self.congestedLink(backlog: 20_000), makeABR: { _ in throw NoABR() })
         streamer.qualityMode = .auto
         var reports: [StreamStats] = []
@@ -380,7 +383,7 @@ final class StreamerTests: XCTestCase {
     func testManualModeIgnoresTheLink() throws {
         let h = try Harness()
         let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq,
-                                makeCodec: { try LDACEncoder(sampleRate: $1, quality: $2) },
+                                makeCodec: { try LDACEncoder(sampleRate: $1, quality: $2, mtu: $3) },
                                 makeLinkSampler: Self.congestedLink(backlog: 20_000))
         var reports: [StreamStats] = []
         streamer.onStats = { reports.append($0) }
@@ -397,7 +400,7 @@ final class StreamerTests: XCTestCase {
     func testManualQualityMidStreamTurnsAutoOff() throws {
         let h = try Harness()
         let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq,
-                                makeCodec: { try LDACEncoder(sampleRate: $1, quality: $2) },
+                                makeCodec: { try LDACEncoder(sampleRate: $1, quality: $2, mtu: $3) },
                                 makeLinkSampler: Self.congestedLink(backlog: 0))
         streamer.qualityMode = .auto
         try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
@@ -415,13 +418,62 @@ final class StreamerTests: XCTestCase {
         _ = h.reader.finish()
     }
 
+    // MARK: - Transport MTU
+
+    func testEncodersAreSizedFromA672ByteMTU() throws {
+        XCTAssertEqual(Streamer.encoderMTU(transportMTU: 672, codec: .aptxHD), 672)
+        XCTAssertEqual(Streamer.encoderMTU(transportMTU: 0, codec: .aptxHD), 679, "unknown: the 679 fallback")
+        XCTAssertEqual(Streamer.encoderMTU(transportMTU: 0, codec: .ldac), 679)
+        XCTAssertEqual(Streamer.encoderMTU(transportMTU: 672, codec: .ldac), 679, "libldac cannot go below 679")
+        XCTAssertEqual(Streamer.encoderMTU(transportMTU: 1017, codec: .ldac), 1017)
+        let aptx = try XCTUnwrap(try CodecKind.aptxHD.makeEncoder(sampleRate: .hz48000, quality: .hq, mtu: 672) as? AptXHDEncoder)
+        XCTAssertEqual(aptx.codewordsPerPacket, (672 - 12) / 6, "110 codewords: 660 bytes + the RTP header = 672")
+        let ldac = try XCTUnwrap(try CodecKind.ldac.makeEncoder(sampleRate: .hz48000, quality: .hq, mtu: 1017) as? LDACEncoder)
+        XCTAssertEqual(ldac.quality, .hq)
+    }
+
+    func testAptXHDPacketsFillThe672ByteTransportMTU() throws {
+        let h = try Harness()
+        h.session.mtu = 672
+        var mtus: [Int] = []
+        let streamer = Streamer(session: h.session, codec: .aptxHD, sampleRate: .hz48000, quality: .hq,
+                                makeCodec: { kind, rate, q, mtu in mtus.append(mtu); return try kind.makeEncoder(sampleRate: rate, quality: q, mtu: mtu) })
+        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
+        spin(1.2)
+        streamer.stop()
+        let packets = h.reader.finish()
+        XCTAssertEqual(mtus, [672])
+        XCTAssertGreaterThan(packets.count, 50)
+        XCTAssertTrue(packets.allSatisfy { $0.count == 672 }, "12-byte RTP header + 110 codewords: \(Set(packets.map(\.count)))")
+    }
+
+    func testEncoderIsRemadeWhenTheTransportMTUIsKnown() throws {
+        let h = try Harness()
+        h.session.holdsInConnecting = true
+        var mtus: [Int] = []
+        let streamer = Streamer(session: h.session, codec: .aptxHD, sampleRate: .hz48000, quality: .hq,
+                                makeCodec: { kind, rate, q, mtu in mtus.append(mtu); return try kind.makeEncoder(sampleRate: rate, quality: q, mtu: mtu) })
+        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
+        XCTAssertEqual(mtus, [679], "the transport is not open yet: the fallback")
+        h.session.mtu = 672                     // the transport came with its MTU
+        h.session.move(to: .streaming)
+        XCTAssertEqual(mtus, [679, 672], "remade for the transport before the first packet")
+        spin(1.2)
+        streamer.stop()
+        let packets = h.reader.finish()
+        XCTAssertGreaterThan(packets.count, 50)
+        XCTAssertTrue(packets.allSatisfy { $0.count == 672 })
+        let seqs = packets.map { UInt16($0[2]) << 8 | UInt16($0[3]) }
+        XCTAssertEqual(seqs, (0..<seqs.count).map { UInt16($0) })
+    }
+
     // MARK: - Codecs
 
     func testStreamerSendsAptXHDPacketsWithoutMediaHeader() throws {
         let h = try Harness()
         var kinds: [CodecKind] = []
         let streamer = Streamer(session: h.session, codec: .aptxHD, sampleRate: .hz48000, quality: .hq,
-                                makeCodec: { kind, _, _ in kinds.append(kind); return FakeAptXCodec() })
+                                makeCodec: { kind, _, _, _ in kinds.append(kind); return FakeAptXCodec() })
         var reports: [StreamStats] = []
         streamer.onStats = { reports.append($0) }
         try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
@@ -464,7 +516,7 @@ final class StreamerTests: XCTestCase {
         let h = try Harness()
         var rates: [LDACSampleRate] = []
         let streamer = Streamer(session: h.session, codec: .aptxHD, sampleRate: .hz96000, quality: .hq,
-                                makeCodec: { _, rate, _ in rates.append(rate); return FakeAptXCodec() })
+                                makeCodec: { _, rate, _, _ in rates.append(rate); return FakeAptXCodec() })
         XCTAssertEqual(streamer.sampleRate, .hz48000, "aptX HD runs at 44.1/48 kHz only")
         try streamer.start(source: SineSource(rate: 48000, seconds: 3, preroll: 0.3))
         XCTAssertEqual(h.session.startedBit, LDACSampleRate.hz48000.avdtpBit)
@@ -487,7 +539,7 @@ final class StreamerTests: XCTestCase {
 
     func testCodecSwitchWhileBusyRevertsAndRetriesOnce() throws {
         let h = try Harness()
-        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { kind, rate, q in
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { kind, rate, q, _ in
             kind == .ldac ? try LDACEncoder(sampleRate: rate, quality: q) as any AudioCodec : FakeAptXCodec()
         })
         streamer.codecRetryDelay = 0.5
@@ -511,7 +563,7 @@ final class StreamerTests: XCTestCase {
     func testCodecSwitchThatNeverStartsStaysReverted() throws {
         let h = try Harness()
         h.session.refusesCodecSwitch = true
-        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { kind, rate, q in
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { kind, rate, q, _ in
             kind == .ldac ? try LDACEncoder(sampleRate: rate, quality: q) as any AudioCodec : FakeAptXCodec()
         })
         streamer.codecRetryDelay = 0.2
@@ -532,7 +584,7 @@ final class StreamerTests: XCTestCase {
         let h = try Harness()
         h.session.reopensTransport = true
         var kinds: [CodecKind] = []
-        let streamer = Streamer(session: h.session, sampleRate: .hz96000, quality: .hq, makeCodec: { kind, rate, q in
+        let streamer = Streamer(session: h.session, sampleRate: .hz96000, quality: .hq, makeCodec: { kind, rate, q, _ in
             kinds.append(kind)
             return kind == .ldac ? try LDACEncoder(sampleRate: rate, quality: q) : FakeAptXCodec()
         })
@@ -705,14 +757,52 @@ final class StreamerTests: XCTestCase {
         _ = rig.finish()
     }
 
+    func testABRRespectsDropCeiling() throws {
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.engine.setMode(.auto)
+        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
+        XCTAssertEqual(rig.engine.currentQuality, .hq)
+        rig.clock.t += 1.0                 // a pacer drop while hq was playing
+        rig.deliverDue()
+        rig.engine.pump()
+        let dropAt = rig.clock.t
+        var seen: [LDACQuality] = []
+        while rig.clock.t < dropAt + 59 {  // a clean link from now on: ABR alone climbs back to hq within seconds
+            rig.tick()
+            if seen.last != rig.engine.currentQuality { seen.append(rig.engine.currentQuality) }
+        }
+        XCTAssertEqual(rig.stats.dropEvents, 1)
+        let afterDrop = Array(seen.drop { $0 == .hq })   // hq until the sample that sees the drop
+        XCTAssertEqual(afterDrop.first, .q0, "the drop's immediate steps: \(seen)")
+        XCTAssertFalse(afterDrop.contains(.hq), "held at most one step below hq for 60 s: \(seen)")
+        XCTAssertEqual(seen.last, .sq, "up to the ceiling: \(seen)")
+        while rig.clock.t < dropAt + 90 { rig.tick() }
+        XCTAssertEqual(rig.engine.currentQuality, .hq, "the ceiling is lifted after 60 s")
+        _ = rig.finish()
+    }
+
+    func testABRSeesEverySampleDuringTheWarmUp() throws {
+        // libldac wants ldac_ABR_Proc every interval: during the warm-up the depth is recorded (enabled false), so
+        // a sustained backlog that started during the warm-up acts at once when it ends.
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.engine.setMode(.auto)
+        for _ in 0..<(125 + 100) { rig.tick() }   // pre-roll, then 0.4 s of the 1 s warm-up
+        XCTAssertEqual(rig.engine.currentQuality, .hq)
+        rig.extra.overduePackets = 2              // a shallow, steady queue: only ABR's 0.5 s average (> 1.5) catches it
+        for _ in 0..<175 { rig.tick() }           // to 0.1 s past the warm-up: one enabled sample
+        XCTAssertEqual(rig.engine.currentQuality, .sq,
+                       "the warm-up's samples are in ABR's history: the average applies at the first enabled sample")
+        _ = rig.finish()
+    }
+
     func testABRIgnoresThePrerollBurstButNotLaterBackpressure() throws {
         let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
         rig.engine.setMode(.auto)
-        rig.extra.overduePackets = 10      // during the pre-roll and 1 s of sending after it: only a baseline
-        for _ in 0..<(125 + 200) { rig.tick() }   // 0.5 s pre-roll, then 0.8 s of sending
+        rig.extra.overduePackets = 10      // during the pre-roll and the burst after it: recorded, not acted on
+        for _ in 0..<(125 + 100) { rig.tick() }   // 0.5 s pre-roll, then 0.4 s of sending
         XCTAssertEqual(rig.engine.currentQuality, .hq)
-        rig.extra.overduePackets = 0
-        for _ in 0..<250 { rig.tick() }
+        rig.extra.overduePackets = 0       // the burst is over well before the warm-up ends: out of ABR's 0.5 s window
+        for _ in 0..<350 { rig.tick() }
         XCTAssertEqual(rig.engine.currentQuality, .hq)
         rig.extra.backpressureTicks += 6   // six writes refused within one interval: critical
         for _ in 0..<25 { rig.tick() }
@@ -825,7 +915,7 @@ final class StreamerTests: XCTestCase {
     private func peakSeenByEncoder(gain: Float) throws -> Float {
         let h = try Harness()
         let spy = SpyEncoder()
-        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { _, _, _ in spy })
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { _, _, _, _ in spy })
         streamer.gain = gain
         try streamer.start(source: SineSource(rate: 48000, seconds: 0.2, preroll: 0.2))
         spin(0.3)
@@ -879,6 +969,9 @@ private final class FakeSession: HBAVDTPSession {
 
     override var state: HBSessionState { fakeState }
     override var transportFD: Int32 { fakeState == .streaming || fakeState == .suspended ? fd : -1 }
+    /// The transport's outgoing MTU (0 = unknown, as with a bare fd).
+    var mtu: UInt16 = 0
+    override var transportMTU: UInt16 { mtu }
 
     private(set) var reconfiguredBits: [UInt8] = []
     private var negotiatedBit: UInt8 = 0

@@ -127,15 +127,21 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 }
 
 - (instancetype)initWithSignalingChannel:(nullable HBL2CAPChannel *)sig transportProvider:(void (^)(void (^)(int)))provider {
+    if (!(self = [super init])) return nil;
     void (^fdOnly)(void (^)(int)) = [provider copy];
-    return [self initWithSignalingChannel:sig mtuTransportProvider:^(void (^done)(int, uint16_t)) {
-        fdOnly(^(int fd) { done(fd, 0); });
-    }];
+    [self setUpTestSessionOn:sig provider:^(void (^done)(int, uint16_t)) { fdOnly(^(int fd) { done(fd, 0); }); }];
+    return self;
 }
 
 - (instancetype)initWithSignalingChannel:(nullable HBL2CAPChannel *)sig
                     mtuTransportProvider:(void (^)(void (^)(int, uint16_t)))provider {
     if (!(self = [super init])) return nil;
+    [self setUpTestSessionOn:sig provider:provider];
+    return self;
+}
+
+/// Shared by the test inits (not one init calling the other: a Swift subclass overriding only one would trap).
+- (void)setUpTestSessionOn:(HBL2CAPChannel *)sig provider:(void (^)(void (^)(int, uint16_t)))provider {
     _transportFD = -1;
     _transactionTimeout = 5.0;
     _signalingOpenTimeout = 3.0;
@@ -145,7 +151,6 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     _maxNegotiationRetries = 3;
     _transportProvider = [provider copy];
     [self adoptSignaling:sig];
-    return self;
 }
 
 - (instancetype)initWithSignalingOpener:(void (^)(void (^)(HBL2CAPChannel *, NSInteger)))opener

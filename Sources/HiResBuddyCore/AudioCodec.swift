@@ -35,11 +35,12 @@ public enum CodecKind: String, Codable, CaseIterable, Sendable {
         }
     }
 
-    /// A new encoder for this codec (quality is LDAC's; aptX HD has none).
-    public func makeEncoder(sampleRate: LDACSampleRate, quality: LDACQuality) throws -> any AudioCodec {
+    /// A new encoder for this codec (quality is LDAC's; aptX HD has none), its packets sized for `mtu` bytes on the
+    /// wire (RTP header included): aptX HD fills it ((mtu − 12) / 6 codewords); LDAC needs at least 679.
+    public func makeEncoder(sampleRate: LDACSampleRate, quality: LDACQuality, mtu: Int = 679) throws -> any AudioCodec {
         switch self {
-        case .ldac: return try LDACEncoder(sampleRate: sampleRate, quality: quality)
-        case .aptxHD: return try AptXHDEncoder(sampleRate: sampleRate)
+        case .ldac: return try LDACEncoder(sampleRate: sampleRate, quality: quality, mtu: mtu)
+        case .aptxHD: return try AptXHDEncoder(sampleRate: sampleRate, mtu: mtu)
         }
     }
 }
