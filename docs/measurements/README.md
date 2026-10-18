@@ -1,0 +1,55 @@
+# Measurements: Bluetooth capture and report
+
+Use this to answer "where is audio lost?" with data (bluetoothd retries, ACL drops, our own queue)
+and to attach evidence to a bug report.
+
+## Capture
+
+```
+scripts/hci-capture.sh -d 120 -o ~/Desktop/bt     # 120 s; omit -d to run until Ctrl-C
+```
+
+It writes `bt-<timestamp>.log`: the unified log of `bluetoothd` (`com.apple.bluetooth`) and of the app
+(`HiResBuddy`), including INFO level (the Auto-quality decisions are INFO). Start it, then start the
+stream and reproduce the problem (a glitch 10-20 s in, 990 kbps with interference, etc.).
+
+Optional HCI trace: if `/Applications/PacketLogger.app` exists (Additional Tools for Xcode) the script
+prints how to record a `.pklg` next to the log. `tshark` (Wireshark) is needed to read it.
+
+## Report
+
+```
+python3 scripts/hci-report.py bt-20261018-120000.log [--addr 38:18:4c:aa:bb:cc]
+python3 scripts/hci-report.py bt-20261018-120000.pklg     # needs tshark
+```
+
+`--addr` is the headphones' address; without it the most frequent address in the ACL/L2CAP/A2DP/AVDTP
+lines is used (marked "inferred"). Lines from another address are marked `[OTHER DEVICE]`.
+
+The timeline is in seconds from the first event. Kinds: `app-*` (our takeover, signaling attempts,
+stream start/end), `auto-down/up` (Auto quality), `avdtp-connect/-discover/-state/-result` (bluetoothd
+opening its own A2DP connection), `acl-up/down`, `l2cap-up/down`, `sco-hfp`, `a2dp-delay`,
+`link-quality` (SNR, retransmissions). The `.pklg` mode prints AVDTP signal ids and L2CAP PSM/CID per packet.
+
+## Metrics
+
+| Metric | Meaning |
+|---|---|
+| bluetoothd A2DP retries during our stream | Count of `AVDTP_Connect(` by bluetoothd between our stream start and end. macOS tries to take the headphones back; the headphones reject (`DISCOVER - REJECT`, `STATUS 559`). Each can cause a short dropout. |
+| stream start to first retry | Seconds from our first "streaming" line to the first retry. A stable value (10-20 s) points at a bluetoothd timer, not at radio conditions. |
+| auto step-downs / step-ups | Number of Auto quality changes (hq to sq is a step-down). Many step-downs with `drops`/`write errors` in the line mean the link, not the encoder, is the limit; `queued` close to zero with `backpressure` high means our queue drained. |
+| other-device audio during the stream | A2DP delay report or SCO/HFP event from a different address while we stream. Flagged `!!`: another device's audio can compete for the radio, and SCO on the headphones ends A2DP. |
+
+`SNR` and `Retransmission Rx` lines (printed by bluetoothd at disconnect) are in the timeline: high
+retransmissions with low SNR indicate radio loss; no retransmissions with a growing app backlog indicate
+our side.
+
+## Attaching to a bug report
+
+Attach the `.log` (and `.pklg` if any) plus the report output. The log contains Bluetooth addresses of
+nearby devices; edit them out if that matters to you, and say which address is the headphones. Mention
+the headphones model, codec, quality (or Auto), sample rate, and whether Wi-Fi was busy. Name real
+measurement write-ups `YYYY-MM-DD-<device>.md` in this directory.
+
+Tests for the tooling: `scripts/test-tools.sh` (fixtures in `Tests/Fixtures/hci/` are synthetic,
+modelled on the real line formats).

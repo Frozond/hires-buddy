@@ -101,6 +101,17 @@ equivalent, used for hardware testing. **Do not run `probe` while macOS is playi
 headphones:** opening the AVDTP signaling channel next to macOS's own makes the headphones drop the
 Bluetooth link about 5 s later, and they do not reconnect by themselves.
 
+## Как снять дамп для баг-репорта
+
+```
+scripts/hci-capture.sh -d 120 -o ~/Desktop/bt
+python3 scripts/hci-report.py ~/Desktop/bt/bt-*.log
+```
+
+Скрипт пишет логи `bluetoothd` и приложения, отчёт показывает повторные AVDTP-соединения macOS,
+разрывы ACL, шаги Auto-качества и чужое аудио во время стрима. Подробности и что приложить к
+баг-репорту: [docs/measurements/README.md](docs/measurements/README.md).
+
 ## The original prototype
 
 `player/ldacplay` streams a WAV/FLAC file to the headphones over LDAC at 44.1–96 kHz:
@@ -149,7 +160,7 @@ awaits its first hardware check — reports welcome.
   `Sources/LDACEncoder/` — Swift wrapper over libldac; `Sources/AptXEncoder/` — aptX HD encoder;
   `Sources/hiresbuddy-cli/` — the CLI.
 - `driver/` — the "HiRes Buddy" virtual audio device (BlackHole fork) build/install scripts.
-- `scripts/bundle.sh` — assembles `build/HiResBuddy.app`.
+- `scripts/bundle.sh` — assembles `build/HiResBuddy.app`; `scripts/hci-capture.sh`, `scripts/hci-report.py` — measurement tooling (tests: `scripts/test-tools.sh`).
 - `player/`, `spike/` — the original prototype and probes.
 - `third_party/libldac/` — Sony's LDAC encoder from AOSP, Apache 2.0, vendored unchanged.
 - `third_party/ffmpeg-aptx/` — FFmpeg's aptX / aptX HD encoder (`aptx.c`, `aptx.h`, `aptxenc.c`), LGPL-2.1+,
