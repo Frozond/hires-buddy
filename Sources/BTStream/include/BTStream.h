@@ -276,7 +276,14 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// HBErrorTimeout). Ignored in other states, while a transaction is pending, or when sfBit is already the
 /// negotiated one.
 - (void)reconfigureWithSampleRateBit:(uint8_t)sfBit;
-/// YES while reconfigureWithSampleRateBit: is in progress.
+/// Switches the running stream to another codec (e.g. LDAC -> aptX HD) at sfBit without giving the headphones back
+/// to macOS: the delegate sees Suspended, then CLOSE, DISCOVER, GET_CAPABILITIES until a sink offers `codec` at sfBit,
+/// SET_CONFIGURATION, OPEN, a new transport from the helper, START, and Streaming again — the reconfigure's reopen
+/// path, no takeover, no restoreHook. No sink offering it -> Failed HBErrorNoHiResCodec (restoring as any failure
+/// after a takeover does). The same codec as now is a plain reconfigureWithSampleRateBit:. Ignored outside
+/// Streaming, while busy, or when the codec cannot run at sfBit.
+- (void)switchToCodec:(HBCodecConfig *)codec sampleRateBit:(uint8_t)sfBit NS_SWIFT_NAME(switchCodec(to:sampleRateBit:));
+/// YES while reconfigureWithSampleRateBit: or switchToCodec:sampleRateBit: is in progress.
 @property(readonly) BOOL reconfiguring;
 /// SUSPEND + CLOSE (each waited for at most 1 s), closes the channels, terminates the helper, runs restoreHook
 /// (unless a failure already did), then Closed.

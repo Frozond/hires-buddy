@@ -2,6 +2,16 @@ import XCTest
 @testable import HiResBuddyCore
 
 final class AudioCaptureTests: XCTestCase {
+    func testFollowRateWithinAptXHDRates() {
+        let aptx = CodecKind.aptxHD.supportedRates
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 96_000, allowed: aptx) == (48_000, true))
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 88_200, allowed: aptx) == (48_000, true))
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 192_000, allowed: aptx) == (48_000, true))
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 44_100, allowed: aptx) == (44_100, false))
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 48_000, allowed: aptx) == (48_000, false))
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 96_000, allowed: CodecKind.ldac.supportedRates) == (96_000, false))
+    }
+
     func testCaptureDeliversSilenceWhenNothingPlays() throws {
         try XCTSkipIf(OutputDeviceSwitcher().deviceID(named: AudioCapture.deviceName) == nil,
                       "\(AudioCapture.deviceName) driver not installed")

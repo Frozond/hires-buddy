@@ -433,6 +433,199 @@ final class SessionControllerTests: XCTestCase {
         await spin(until: { !h.controller.isReturningHeadphones })
     }
 
+    // MARK: - Codecs
+
+    func testDefaultCodecPrefersLDAC() {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        XCTAssertEqual(h.controller.codec, .ldac, "unknown headphones: LDAC first")
+
+        h.cacheCaps(CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        var c = h.makeController()
+        c.refreshHeadphones()
+        XCTAssertEqual(c.codec, .ldac, "both offered: LDAC")
+
+        h.cacheCaps(CodecCapabilities(aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        c = h.makeController()
+        c.refreshHeadphones()
+        XCTAssertEqual(c.codec, .aptxHD, "aptX HD only")
+
+        h.cacheCaps(CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        h.defaults.set("aptxHD", forKey: "codec.\(xm4.id)")
+        c = h.makeController()
+        c.refreshHeadphones()
+        XCTAssertEqual(c.codec, .aptxHD, "the user's saved choice wins")
+        c.codec = .ldac
+        XCTAssertEqual(h.defaults.string(forKey: "codec.\(xm4.id)"), "ldac", "a choice is persisted per address")
+    }
+
+    func testCodecPickerHiddenForSingleCodec() {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        XCTAssertEqual(h.controller.availableCodecs, [], "unknown until a session has asked")
+        XCTAssertFalse(h.controller.showsCodecPicker)
+
+        h.cacheCaps(CodecCapabilities(ldacRates: 0x3C))
+        var c = h.makeController()
+        c.refreshHeadphones()
+        XCTAssertEqual(c.availableCodecs, [.ldac])
+        XCTAssertFalse(c.showsCodecPicker, "XM4: LDAC only, no picker")
+
+        h.cacheCaps(CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        c = h.makeController()
+        c.refreshHeadphones()
+        XCTAssertEqual(c.availableCodecs, [.ldac, .aptxHD])
+        XCTAssertTrue(c.showsCodecPicker)
+    }
+
+    func testCodecCapsAreCachedFromTheSession() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        h.recorder.sessions[0].rates = 0x3C
+        h.recorder.sessions[0].aptxRates = 0x30
+        h.recorder.sessions[0].aptxChannels = 0x02
+        h.recorder.sessions[0].move(to: .streaming)
+        XCTAssertEqual(h.controller.availableCodecs, [.ldac, .aptxHD])
+        let data = h.defaults.data(forKey: "codecCaps.\(xm4.id)")
+        XCTAssertEqual(data.flatMap { try? JSONDecoder().decode(CodecCapabilities.self, from: $0) },
+                       CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.controller.phase == .off })
+    }
+
+    func testCodecSwitchRestartsSessionCleanly() async {
+        let h = Harness()
+        h.cacheCaps(CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        h.capture.sampleRate = 96_000
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        let session = h.recorder.sessions[0]
+        XCTAssertEqual(session.startedCodec?.isLDAC, true)
+        XCTAssertEqual(session.startedBit, LDACSampleRate.hz96000.avdtpBit)
+        session.move(to: .streaming)
+        XCTAssertEqual(h.controller.streamer?.isAutoQualityActive, true)
+
+        h.controller.codec = .aptxHD
+        XCTAssertEqual(session.switchedCodecs.map(\.isAptXHD), [true], "the stream is closed and renegotiated")
+        XCTAssertEqual(h.capture.limits.last, [44_100, 48_000], "the capture is held at aptX HD's rates")
+        XCTAssertEqual(session.negotiatedSampleRateBit, LDACSampleRate.hz48000.avdtpBit)
+        XCTAssertEqual(h.controller.phase, .streaming)
+        session.move(to: .streaming)
+
+        XCTAssertEqual(h.recorder.sessions.count, 1, "same link, same session: no takeover again")
+        XCTAssertFalse(session.stopCalled)
+        XCTAssertFalse(session.restoredSystemAudio, "the headphones were never handed back to macOS")
+        XCTAssertFalse(h.controller.isReturningHeadphones)
+        XCTAssertEqual(h.directory.defaultOutput, hiresBuddy.id, "the output stays on HiRes Buddy")
+        XCTAssertEqual(h.controller.phase, .streaming)
+        XCTAssertEqual(h.controller.streamer?.codec, .aptxHD)
+        XCTAssertEqual(h.controller.streamer?.isAutoQualityActive, false, "Auto is LDAC-only")
+        XCTAssertEqual(h.controller.qualityMode, .auto, "the saved Авто is kept")
+        XCTAssertEqual(h.makeController().qualityMode, .auto)
+        XCTAssertEqual(h.defaults.string(forKey: "codec.\(xm4.id)"), "aptxHD")
+
+        h.controller.codec = .ldac                          // and back
+        XCTAssertEqual(session.switchedCodecs.map(\.isLDAC), [false, true])
+        XCTAssertEqual(h.capture.limits.last, [44_100, 48_000, 88_200, 96_000])
+        session.move(to: .streaming)
+        XCTAssertEqual(h.controller.streamer?.isAutoQualityActive, true, "Auto again on LDAC")
+
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.controller.phase == .off })
+    }
+
+    func testCodecFallbackToAptXHDWhenLDACMissing() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        XCTAssertEqual(h.controller.codec, .ldac)
+        h.controller.setEnabled(true)
+        XCTAssertEqual(h.controller.statusLine, "Подключаю LDAC…")
+        let first = h.recorder.sessions[0]
+        XCTAssertEqual(first.startedCodec?.isLDAC, true)
+        first.sinkCount = 3                                 // FreeBuds-like: SBC, AAC, aptX HD — no LDAC
+        first.aptxRates = 0x30
+        first.aptxChannels = 0x02
+        h.link.connected = [false, true]                    // the failure's restore drops the link, macOS reconnects
+        first.move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
+
+        XCTAssertEqual(h.controller.phase, .connecting, "not an error: retrying with aptX HD")
+        XCTAssertEqual(h.controller.statusLine, "LDAC нет — подключаю aptX HD…")
+        XCTAssertEqual(h.controller.availableCodecs, [.aptxHD])
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.recorder.sessions.count == 2 })
+        XCTAssertEqual(h.recorder.sessions.count, 2, "a new session once the headphones are back")
+        let second = h.recorder.sessions[1]
+        XCTAssertEqual(second.startedCodec?.isAptXHD, true)
+        XCTAssertEqual(h.controller.codec, .aptxHD)
+        XCTAssertNil(h.defaults.string(forKey: "codec.\(xm4.id)"), "an automatic fallback is not a user choice")
+        XCTAssertEqual(h.capture.limits.last, [44_100, 48_000])
+        second.move(to: .streaming)
+        XCTAssertEqual(h.controller.phase, .streaming)
+        XCTAssertEqual(h.controller.streamer?.stats.codecName, "aptX HD")
+
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.controller.phase == .off })
+        let relaunched = h.makeController()
+        relaunched.refreshHeadphones()
+        XCTAssertEqual(relaunched.codec, .aptxHD, "next time aptX HD straight away (cached capabilities)")
+    }
+
+    func testNoFallbackWhenNeitherCodecIsOffered() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        h.recorder.sessions[0].sinkCount = 2
+        h.link.connected = [false, true]
+        h.recorder.sessions[0].move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
+        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают Hi-Res кодеки"))
+        h.directory.devices.append(xm4Output)
+        await spin(until: { !h.controller.isReturningHeadphones })
+        XCTAssertEqual(h.recorder.sessions.count, 1, "no retry")
+    }
+
+    func testAptXHDStreamCapsTheSourceRateTo48k() async {
+        let h = Harness()
+        h.cacheCaps(CodecCapabilities(aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        h.capture.sampleRate = 96_000
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        let session = h.recorder.sessions[0]
+        XCTAssertEqual(session.startedCodec?.isAptXHD, true)
+        XCTAssertEqual(h.capture.limits, [[44_100, 48_000]])
+        XCTAssertEqual(session.startedBit, LDACSampleRate.hz48000.avdtpBit)
+        session.move(to: .streaming)
+        h.capture.changeRate(to: 96_000)                    // even if the source reported it, the stream stays at 48
+        XCTAssertEqual(session.reconfiguredBits, [])
+        XCTAssertEqual(h.controller.streamer?.sampleRate, .hz48000)
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.controller.phase == .off })
+    }
+
+    func testRefreshPrefersAConnectedPairOverADisconnectedAutoPick() {
+        let budsA = Headphones(id: "aa-aa-aa-aa-aa-aa", name: "A", isConnected: true, ldacSampleRates: nil)
+        let budsB = Headphones(id: "bb-bb-bb-bb-bb-bb", name: "B", isConnected: false, ldacSampleRates: nil)
+        let h = Harness(paired: [budsA, budsB])
+        h.controller.refreshHeadphones()
+        XCTAssertEqual(h.controller.selected?.id, budsA.id)
+        h.paired = [Headphones(id: budsA.id, name: "A", isConnected: false, ldacSampleRates: nil),
+                    Headphones(id: budsB.id, name: "B", isConnected: true, ldacSampleRates: nil)]
+        h.controller.refreshHeadphones()
+        XCTAssertEqual(h.controller.selected?.id, budsB.id, "the automatic pick follows the connected pair")
+
+        h.controller.selectHeadphones(h.controller.headphones[0])   // a manual choice of the disconnected one
+        h.controller.refreshHeadphones()
+        XCTAssertEqual(h.controller.selected?.id, budsA.id, "a manual choice stays")
+    }
+
     // MARK: - Fast failures
 
     func testPrivateAPIUnavailableShowsErrorImmediately() async {
@@ -658,7 +851,8 @@ private final class Harness {
     let defaults: UserDefaults
     let recorder = SessionRecorder()
     var controller: SessionController!
-    private let paired: [Headphones]
+    /// What `listPaired` returns; tests may change it between refreshes.
+    var paired: [Headphones]
     private let installer: @MainActor () async throws -> Void
     private let timing: SessionController.Timing
 
@@ -680,7 +874,7 @@ private final class Harness {
     func makeController() -> SessionController {
         SessionController(
             defaults: defaults,
-            listPaired: { [paired] in paired },
+            listPaired: { [weak self] in self?.paired ?? [] },
             makeSession: { [directory, recorder] device in
                 recorder.addresses.append(device.addressString.lowercased().replacingOccurrences(of: ":", with: "-"))
                 directory.devices.removeAll { $0.uid == xm4Output.uid }   // takeover: the headphones' output goes
@@ -694,6 +888,13 @@ private final class Harness {
             requestMicrophone: { $0(true) },   // synchronous: the tests drive the phases step by step
             installer: installer,
             timing: timing)
+    }
+}
+
+extension Harness {
+    /// As a session would have left it: the codecs the headphones offered, cached per address.
+    func cacheCaps(_ caps: CodecCapabilities, for address: String = xm4.id) {
+        defaults.set(try! JSONEncoder().encode(caps), forKey: "codecCaps.\(address)")
     }
 }
 
@@ -736,6 +937,12 @@ private final class FakeCapture: PCMSource, RateFollowingSource {
     var onRateChange: ((Int) -> Void)?
     /// The device rate at enable (AudioCapture reads it).
     var sampleRate = 48_000
+    private(set) var limits: [Set<Int>] = []
+    /// As AudioCapture before start: a device rate outside the limit is set to 48 kHz.
+    func limitRates(to rates: Set<Int>) {
+        limits.append(rates)
+        if !rates.contains(sampleRate) { sampleRate = 48_000 }
+    }
     /// As AudioCapture when the player switches the device rate.
     func changeRate(to hz: Int) {
         sampleRate = hz
@@ -802,10 +1009,30 @@ private final class FakeSession: HBAVDTPSession {
     private var negotiatedBit: UInt8 = 0
     override var negotiatedSampleRateBit: UInt8 { negotiatedBit }
 
-    override func start(withSampleRateBit sfBit: UInt8) {
+    private(set) var startedCodec: HBCodecConfig?
+    private(set) var switchedCodecs: [HBCodecConfig] = []
+    var aptxRates: UInt8 = 0
+    var aptxChannels: UInt8 = 0
+    private var busy = false
+    override var reconfiguring: Bool { busy }
+    override var discoveredCapabilities: [String: NSNumber] {
+        ["ldacRates": NSNumber(value: rates), "aptxHDRates": NSNumber(value: aptxRates),
+         "aptxHDChannels": NSNumber(value: aptxChannels)]
+    }
+
+    override func start(withCodec codec: HBCodecConfig, sampleRateBit sfBit: UInt8) {
+        startedCodec = codec
         startedBit = sfBit
         negotiatedBit = sfBit
         move(to: .connecting)
+    }
+
+    /// As the real session: Suspended at once (CLOSE); the test moves it on to Streaming (renegotiated).
+    override func switchCodec(to codec: HBCodecConfig, sampleRateBit sfBit: UInt8) {
+        switchedCodecs.append(codec)
+        negotiatedBit = sfBit
+        busy = true
+        move(to: .suspended)
     }
 
     /// Accepted at once (no Suspended round trip): the Streamer just switches its encoder.
@@ -821,6 +1048,7 @@ private final class FakeSession: HBAVDTPSession {
 
     func move(to state: HBSessionState, error: Error? = nil) {
         fakeState = state
+        if state != .suspended { busy = false }
         delegate?.session(self, didChange: state, error: error)
     }
 }

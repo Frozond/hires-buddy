@@ -660,6 +660,32 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     [self sendOrFail:HBAVDTPSuspend payload:self.acpPayload];
 }
 
+- (void)switchToCodec:(HBCodecConfig *)codec sampleRateBit:(uint8_t)sfBit {
+    if (_state != HBSessionStreaming || _stopping || _pending || _reconfiguring || !_sig) {
+        SLOG(@"switch to %@ ignored in state %ld%@", codec.name, (long)_state, _pending ? @" (busy)" : @"");
+        return;
+    }
+    if (codec.vendorID == _codec.vendorID && codec.codecID == _codec.codecID) {
+        [self reconfigureWithSampleRateBit:sfBit];
+        return;
+    }
+    if (!(sfBit & codec.supportedSampleRateBits) || (sfBit & (sfBit - 1))) {
+        SLOG(@"switch to %@ at 0x%02x ignored: the codec cannot run at that rate", codec.name, sfBit);
+        return;
+    }
+    HBCodecConfig *target = [codec configWithSampleRateBit:sfBit];
+    SLOG(@"switching codec: %@ -> %@ (CLOSE and renegotiate, the link stays)", _codec, target);
+    _reconfiguring = YES;
+    _reopening = YES;
+    _rediscovers = 0;
+    _sfBit = sfBit;
+    _codec = target;
+    NSUInteger epoch = _epoch;
+    [self setState:HBSessionSuspended error:nil];   // the delegate stops sending before the transport goes
+    if (_epoch != epoch) return;                    // the delegate stopped us
+    [self sendOrFail:HBAVDTPClose payload:self.acpPayload];
+}
+
 - (void)sendReconfigure {
     [self sendOrFail:HBAVDTPReconfigure
              payload:[HBAVDTP reconfigurePayloadForSEID:_acp codec:_codec]];

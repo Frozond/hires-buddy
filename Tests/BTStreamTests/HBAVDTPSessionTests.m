@@ -782,6 +782,78 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
     for (NSNumber *fd in peers) close(fd.intValue);
 }
 
+- (void)testSwitchCodecClosesAndRenegotiatesWithoutRestore {
+    NSMutableArray<NSNumber *> *peers = [NSMutableArray array], *provided = [NSMutableArray array];
+    HBFakeSignalingChannel *ch = [self newFakeChannelKeepingPeerIn:peers];
+    HBAVDTPSession *s = [self sessionOn:ch provided:provided peers:peers];
+    __block int restored = 0;
+    s.restoreHook = ^{ restored++; };
+    HBSessionRecorder *rec = [HBSessionRecorder new];
+    s.delegate = rec;
+    [s startWithSampleRateBit:0x10];
+    [self negotiateUpToOpenOn:ch];
+    Answer(ch, 2, @"");                                               // OPEN → transport #1 → START
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+    int firstFD = s.transportFD;
+
+    [s switchToCodec:HBCodecConfig.aptxHD sampleRateBit:0x10];
+    XCTAssertTrue(s.reconfiguring);
+    XCTAssertEqual(s.state, HBSessionSuspended, @"the delegate pauses its sender");
+    XCTAssertEqualObjects([ch.sent.lastObject subdataWithRange:NSMakeRange(1, 2)], HEX(@"08 0c"), @"CLOSE");
+    Answer(ch, 2, @"");
+    XCTAssertEqual(fcntl(firstFD, F_GETFD), -1, @"the LDAC transport is closed");
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPDiscover);
+    Answer(ch, 2, @"0c 08 10 08");                                    // free sinks: seid 3 (LDAC), seid 4 (aptX HD)
+    Answer(ch, 2, @"01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00");
+    XCTAssertEqualObjects([ch.sent.lastObject subdataWithRange:NSMakeRange(1, 2)], HEX(@"02 10"), @"LDAC skipped");
+    Answer(ch, 2, @"01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00");
+    NSData *conf = ch.sent.lastObject;
+    XCTAssertEqual(SignalOf(conf), HBAVDTPSetConfiguration);
+    XCTAssertEqualObjects([conf subdataWithRange:NSMakeRange(2, conf.length - 2)],
+                          HEX(@"10 04 01 00 07 0d 00 ff d7 00 00 00 24 00 12 00 00 00 00"));
+    Answer(ch, 2, @"");
+    XCTAssertEqualObjects([ch.sent.lastObject subdataWithRange:NSMakeRange(1, 2)], HEX(@"06 10"), @"OPEN");
+    Answer(ch, 2, @"");                                               // → transport #2 → START
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPStart);
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+    XCTAssertTrue(s.negotiatedCodec.isAptXHD);
+    XCTAssertEqual(s.negotiatedSampleRateBit, 0x10);
+    XCTAssertFalse(s.reconfiguring);
+    XCTAssertEqual(provided.count, 2u, @"a new transport from the helper");
+    XCTAssertEqual(s.transportFD, provided.lastObject.intValue);
+    XCTAssertEqual(restored, 0, @"the headphones never go back to macOS");
+    XCTAssertNil(rec.lastError);
+    XCTAssertEqualObjects(rec.states, (@[ @(HBSessionConnecting), @(HBSessionConfigured), @(HBSessionStreaming),
+                                          @(HBSessionSuspended), @(HBSessionStreaming) ]));
+    s = nil;
+    for (NSNumber *fd in peers) close(fd.intValue);
+}
+
+- (void)testSwitchToTheSameCodecIsARateReconfigure {
+    [self driveToStreaming];
+    [_session switchToCodec:HBCodecConfig.ldac sampleRateBit:0x04];
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"80 09 0c"), @"SUSPEND, then RECONFIGURE as for a rate change");
+    [_fake reply:HEX(@"82 09")];
+    XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPReconfigure);
+}
+
+- (void)testSwitchCodecOnlyFromStreaming {
+    [_session switchToCodec:HBCodecConfig.aptxHD sampleRateBit:0x10];
+    XCTAssertEqual(_fake.sent.count, 0u);
+    XCTAssertFalse(_session.reconfiguring);
+}
+
+- (void)testSwitchCodecToAnUnsupportedRateIsIgnored {
+    [self driveToStreaming];
+    NSUInteger sent = _fake.sent.count;
+    [_session switchToCodec:HBCodecConfig.aptxHD sampleRateBit:0x04];  // aptX HD has no 96 kHz
+    XCTAssertEqual(_fake.sent.count, sent);
+    XCTAssertFalse(_session.reconfiguring);
+    XCTAssertEqual(_session.state, HBSessionStreaming);
+}
+
 - (void)testReconfigureOnlyFromStreaming {
     [self driveToStreaming];
     [_fake reply:HEX(@"00 09 0c")];                                   // the sink suspended the stream

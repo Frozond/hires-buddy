@@ -1,9 +1,47 @@
 import AptXEncoder
+import BTStream
 import Foundation
 import LDACEncoder
 
 public enum CodecKind: String, Codable, CaseIterable, Sendable {
     case ldac, aptxHD
+
+    /// For the status line and logs: «LDAC», «aptX HD».
+    public var displayName: String {
+        switch self {
+        case .ldac: return "LDAC"
+        case .aptxHD: return "aptX HD"
+        }
+    }
+
+    /// The sample rates (Hz) the codec runs at in A2DP: LDAC 44.1–96 kHz, aptX HD 44.1/48 kHz.
+    public var supportedRates: Set<Int> {
+        switch self {
+        case .ldac: return [44_100, 48_000, 88_200, 96_000]
+        case .aptxHD: return [44_100, 48_000]
+        }
+    }
+
+    /// `rate` if the codec can run at it, else 48 kHz (aptX HD under an 88.2/96 kHz source).
+    public func cappedRate(_ rate: LDACSampleRate) -> LDACSampleRate {
+        supportedRates.contains(rate.rawValue) ? rate : .hz48000
+    }
+
+    /// Stereo, for `HBAVDTPSession.startWithCodec:sampleRateBit:` / `switchToCodec:sampleRateBit:`.
+    public var config: HBCodecConfig {
+        switch self {
+        case .ldac: return HBCodecConfig.ldac
+        case .aptxHD: return HBCodecConfig.aptxHD
+        }
+    }
+
+    /// A new encoder for this codec (quality is LDAC's; aptX HD has none).
+    public func makeEncoder(sampleRate: LDACSampleRate, quality: LDACQuality) throws -> any AudioCodec {
+        switch self {
+        case .ldac: return try LDACEncoder(sampleRate: sampleRate, quality: quality)
+        case .aptxHD: return try AptXHDEncoder(sampleRate: sampleRate)
+        }
+    }
 }
 
 /// What a sink offered in GET_CAPABILITIES, per codec: A2DP sample-rate masks (LDAC 0x20 44.1, 0x10 48, 0x08 88.2,
@@ -44,6 +82,14 @@ public protocol AudioCodec: AnyObject {
     func encode(_ pcm: UnsafeBufferPointer<Float>) throws -> EncodedPacket?
     func flush() throws -> EncodedPacket?
 }
+
+/// A codec whose quality can be switched mid-stream (LDAC: 990/660/330, and Auto on top of it).
+public protocol QualityAdjustable: AnyObject {
+    var quality: LDACQuality { get }
+    func setQuality(_ quality: LDACQuality) throws
+}
+
+extension LDACEncoder: QualityAdjustable {}
 
 extension LDACEncoder: AudioCodec {
     public var kind: CodecKind { .ldac }

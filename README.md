@@ -1,9 +1,9 @@
 # HiRes Buddy
 
-LDAC (and, planned, aptX HD) Bluetooth audio output for macOS.
+LDAC and aptX HD Bluetooth audio output for macOS.
 
 macOS only sends audio to Bluetooth headphones as SBC or AAC. This project streams any app's audio
-to LDAC headphones from a menu bar app — a thing macOS itself can't do.
+to LDAC or aptX HD headphones from a menu bar app — a thing macOS itself can't do.
 
 **Status: stage 1 done — menu bar app.** `HiRes Buddy.app` lives in the menu bar: a "Hi-Res (LDAC)"
 toggle sends everything the Mac plays to the selected headphones over LDAC 48 kHz, quality
@@ -35,6 +35,30 @@ Using it: pair and connect the headphones in macOS, open the panel, pick them, f
 headphones disconnect and reconnect once (the takeover), then the default output is "HiRes Buddy"
 and any app plays through LDAC; the Mac's volume keys keep working.
 
+## Codecs, quality, sample rate
+
+- **Codec.** LDAC (Sony, 44.1–96 kHz, 990/660/330 kbps) or aptX HD (Qualcomm, 24-bit, 44.1/48 kHz,
+  constant 576 kbps at 48 kHz). Which ones the headphones offer is learned from the first stream (the
+  session logs every endpoint's codec from GET_CAPABILITIES) and remembered per headphones; the list shows
+  it («WH-1000XM4 — LDAC»). The default is LDAC when the headphones have it, else aptX HD; on headphones
+  never streamed to the first try is LDAC, and if they turn out to have aptX HD only the app retries with
+  aptX HD by itself (the headphones go back to macOS for a moment in between: the failed try returns
+  them). The «LDAC | aptX HD» picker appears only for headphones that offer both; the choice is remembered
+  per headphones. Switching it while streaming renegotiates the stream on the same link (AVDTP CLOSE, then
+  a new SET_CONFIGURATION / OPEN / START) — the headphones stay with HiRes Buddy, a short gap in the sound.
+  The status line shows «aptX HD · 48 kHz · 576 kbps» / «LDAC · 96 kHz · 990 kbps».
+- **Quality (LDAC only).** 990/660/330 kbps or «Авто» (the default): Auto starts at 990 and steps down
+  when the radio link backs up (send backlog, write errors, drops), and back up after it has been clean
+  for a while. aptX HD has no quality levels: the picker is hidden and the saved Авто is kept for LDAC.
+- **Sample rate.** The stream follows the rate the player sets on the "HiRes Buddy" device (VOX, Audirvana,
+  Music with lossless switch it per track): LDAC renegotiates to 44.1/48/88.2/96 kHz (AVDTP RECONFIGURE,
+  or CLOSE and renegotiate when the headphones refuse it); above 96 kHz the device is set to 96 kHz. aptX HD
+  runs at 44.1/48 kHz only: an 88.2/96 kHz source sets the device back to 48 kHz (macOS resamples) and the
+  stream stays at 48 kHz.
+
+CLI: `hiresbuddy-cli play|system --codec ldac|aptxhd` (default `ldac`; `--quality` is LDAC's; `play`
+refuses an 88.2/96 kHz file with aptX HD — there is no resampler).
+
 If the sink rejects the setup, the session renegotiates by itself. After switching off, the headphones
 take a few seconds to come back to macOS; the panel shows "Возвращаю наушники системе…" meanwhile, and
 Quit waits for it (pressing «Выход» again quits at once). If the headphones go away by themselves
@@ -60,11 +84,16 @@ nothing tries to page them.
   (it is remembered in the app's defaults). If A2DP does not come back to the headphones, power-cycle
   them (or disconnect/reconnect them in the Bluetooth menu).
 
-- **LDAC support is learned, not probed.** The app never queries headphones it is not streaming to; the
-  list shows «LDAC не проверено» until the first stream. A stream that negotiates LDAC remembers the
-  headphones' LDAC rates; one whose free endpoints have no LDAC says «Наушники не поддерживают LDAC»
-  and the panel keeps that as a hint, but the toggle stays available for a retry. When every endpoint is
-  busy (e.g. another host), nothing is remembered.
+- **Codec support is learned, not probed.** The app never queries headphones it is not streaming to; the
+  list shows «LDAC не проверено» until the first stream. A stream remembers the codecs it saw; one whose
+  free endpoints have neither LDAC nor aptX HD says «Наушники не поддерживают Hi-Res кодеки» and the panel
+  keeps that as a hint, but the toggle stays available for a retry. When every endpoint is busy (e.g.
+  another host), nothing is remembered. The session stops asking at the first endpoint with the codec it
+  wants, so a codec listed after it may stay unknown (no picker) until a stream with the other codec or a
+  failed one has seen all endpoints.
+- **aptX HD is not yet confirmed on hardware.** The encoder matches FFmpeg bit for bit and the negotiation
+  follows bluez/Android; the first check is HUAWEI FreeBuds Pro 4 (whether they offer aptX HD to a Mac at
+  all is part of the check).
 
 `hiresbuddy-cli` (`swift run hiresbuddy-cli probe | play <wav> | system`) is the command-line
 equivalent, used for hardware testing. **Do not run `probe` while macOS is playing to (owns A2DP on) the
@@ -107,14 +136,17 @@ LDAC_ADDR=00-11-22-33-44-55 LDAC_Q=sq ./play.sh "/path/to/track.flac"
   runs. It retries its A2DP every ~10 s; the sink rejects it, and the stray reject on our signaling
   channel is ignored.
 
-Tested only on WH-1000XM4. Other LDAC headphones should negotiate the same way — reports welcome.
+Tested only on WH-1000XM4 (LDAC). Other LDAC headphones should negotiate the same way; aptX HD
+(Qualcomm vendor codec `0x00D7:0x0024`, no media payload header — codewords straight after the RTP header)
+awaits its first hardware check — reports welcome.
 
 ## Layout
 
 - `Sources/HiResBuddy/` — the menu bar app (SwiftUI `MenuBarExtra`); `Sources/HiResBuddyCore/` — session
   controller, streamer, capture, device switching, headphone discovery; `Sources/BTStream/` — AVDTP
   session and L2CAP (Objective-C); `Sources/hiresbuddy-transport/` — the transport-channel helper;
-  `Sources/LDACEncoder/` — Swift wrapper over libldac; `Sources/hiresbuddy-cli/` — the CLI.
+  `Sources/LDACEncoder/` — Swift wrapper over libldac; `Sources/AptXEncoder/` — aptX HD encoder;
+  `Sources/hiresbuddy-cli/` — the CLI.
 - `driver/` — the "HiRes Buddy" virtual audio device (BlackHole fork) build/install scripts.
 - `scripts/bundle.sh` — assembles `build/HiResBuddy.app`.
 - `player/`, `spike/` — the original prototype and probes.

@@ -20,4 +20,11 @@ final class RTPPacketizerTests: XCTestCase {
         XCTAssertEqual(Array(out.prefix(13)), [0x80, 0x60, 0x01, 0x23, 0xA1, 0xB2, 0xC3, 0xD4, 0x01, 0x02, 0x03, 0x04, 0x03])
         XCTAssertEqual(p.sequence, 0x0124)
     }
+
+    func testPacketWithoutMediaHeaderPutsThePayloadRightAfterTheRTPHeader() {
+        var p = RTPPacketizer()
+        let out = p.packet(for: EncodedPacket(frames: 2, bytes: [0xAB, 0xCD], hasMediaHeader: false), timestamp: 8)
+        XCTAssertEqual(Array(out.prefix(12)), [0x80, 0x60, 0, 0, 0, 0, 0, 8, 0, 0, 0, 1])
+        XCTAssertEqual(Array(out.dropFirst(12)), [0xAB, 0xCD])
+    }
 }

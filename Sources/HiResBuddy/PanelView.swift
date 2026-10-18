@@ -2,7 +2,8 @@ import HiResBuddyCore
 import LDACEncoder
 import SwiftUI
 
-/// The menu bar panel: headphones and status, the LDAC toggle, quality, stream stats, device choice.
+/// The menu bar panel: headphones and status, the Hi-Res toggle, codec (when the headphones offer more than one),
+/// LDAC quality, stream stats, device choice.
 struct PanelView: View {
     @ObservedObject var controller: SessionController
 
@@ -17,14 +18,9 @@ struct PanelView: View {
                 .toggleStyle(.switch)
                 .disabled(isBusy || (!isOn && !controller.canEnable))
             if !isOn && !isBusy && !controller.canEnable { hint }
-            if !isOn && !isBusy, let selected = controller.selected, selected.isConnected {
-                switch selected.ldacSampleRates {
-                case nil: Text("Кодек определится при первом включении").font(.caption).foregroundStyle(.secondary)
-                case 0?: Text("Наушники не поддерживают Hi-Res кодеки (повторить попытку?)").font(.caption).foregroundStyle(.secondary)
-                default: EmptyView()
-                }
-            }
-            qualityPicker
+            if !isOn && !isBusy, let selected = controller.selected, selected.isConnected { codecHint(selected) }
+            if controller.showsCodecPicker { codecPicker }
+            if controller.codec == .ldac { qualityPicker }
             if let stats = controller.stats { statsBlock(stats) }
             Divider()
             headphonePicker
@@ -73,8 +69,32 @@ struct PanelView: View {
                 }
             }
         } else {
-            Text("Подключите наушники с LDAC").font(.caption).foregroundStyle(.secondary)
+            Text("Подключите наушники с LDAC или aptX HD").font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    /// What is known about the selected headphones' codecs before a stream.
+    @ViewBuilder private func codecHint(_ h: Headphones) -> some View {
+        let known = controller.knownCodecs(h.id)
+        if known?.isEmpty == true || (known == nil && h.ldacSampleRates == 0) {
+            Text("Наушники не поддерживают Hi-Res кодеки (повторить попытку?)").font(.caption).foregroundStyle(.secondary)
+        } else if known == nil && h.ldacSampleRates == nil {
+            Text("Кодек определится при первом включении").font(.caption).foregroundStyle(.secondary)
+        } else if let known, known.count == 1 {
+            Text("Кодек: \(known[0].displayName)").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    /// «LDAC | aptX HD»: only for headphones that offer both. While streaming, a switch renegotiates the stream on the
+    /// same link (the headphones stay with HiRes Buddy).
+    private var codecPicker: some View {
+        Picker("Кодек", selection: Binding(get: { controller.codec }, set: { controller.codec = $0 })) {
+            ForEach(controller.availableCodecs, id: \.self) { kind in
+                Text(kind.displayName).tag(kind)
+            }
+        }
+        .pickerStyle(.segmented)
+        .disabled(isBusy || controller.phase == .connecting)
     }
 
     /// «990 | 660 | 330 | Авто»: the chosen segment is filled; under Авто the bitrate being streamed is outlined.
@@ -128,7 +148,9 @@ struct PanelView: View {
 
     private func statsBlock(_ s: StreamStats) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(s.codecName) · \(Self.khz(s.sampleRate)) kHz · \(s.bitrateKbps) kbps").font(.callout.monospacedDigit())
+            // aptX HD is constant-bitrate: its nominal rate (576 kbps at 48 kHz); LDAC: what is measured on the wire.
+            let kbps = s.codecName == CodecKind.aptxHD.displayName ? s.nominalBitrateKbps : s.bitrateKbps
+            Text("\(s.codecName) · \(Self.khz(s.sampleRate)) kHz · \(kbps) kbps").font(.callout.monospacedDigit())
             Group {
                 Text("Пакеты: \(s.packets)   Провалы: \(s.dropEvents)")
                 Text("Аптайм: \(Self.uptime(s.uptime))   Буфер: \(String(format: "%.2f", s.bufferSeconds)) с")
@@ -144,14 +166,17 @@ struct PanelView: View {
             set: { id in if let h = controller.headphones.first(where: { $0.id == id }) { controller.selectHeadphones(h) } })) {
             if controller.headphones.isEmpty { Text("Нет сопряжённых наушников").tag(String?.none) }
             ForEach(controller.headphones) { h in
-                Text(Self.label(h)).tag(String?.some(h.id))
+                Text(label(h)).tag(String?.some(h.id))
             }
         }
         .disabled(isBusy || isOn)
     }
 
-    private static func label(_ h: Headphones) -> String {
+    private func label(_ h: Headphones) -> String {
         guard h.isConnected else { return "\(h.name) — не подключены" }
+        if let known = controller.knownCodecs(h.id) {
+            return known.isEmpty ? "\(h.name) — без Hi-Res" : "\(h.name) — " + known.map(\.displayName).joined(separator: ", ")
+        }
         switch h.ldacSampleRates {
         case 0?: return "\(h.name) — без LDAC"
         case nil: return "\(h.name) — LDAC не проверено"

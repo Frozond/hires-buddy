@@ -1,6 +1,7 @@
 // hiresbuddy-cli probe — paired A2DP devices and their LDAC support.
-// hiresbuddy-cli play <wav> [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq|auto] — LDAC playback of a WAV file.
-// hiresbuddy-cli system [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq|auto] — system audio via the HiRes Buddy device.
+// hiresbuddy-cli play <wav> [--addr …] [--codec ldac|aptxhd] [--quality hq|sq|mq|auto] — playback of a WAV file.
+// hiresbuddy-cli system [--addr …] [--codec ldac|aptxhd] [--quality hq|sq|mq|auto] — system audio via HiRes Buddy.
+// --codec defaults to ldac; --quality is LDAC's (aptX HD has none). aptX HD runs at 44.1/48 kHz only.
 import BTStream
 import Foundation
 import HiResBuddyCore
@@ -20,9 +21,9 @@ func die(_ message: String, code: Int32 = 64) -> Never {
 
 let usage = """
     usage: hiresbuddy-cli probe
-           hiresbuddy-cli play <wav> [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq|auto]
-           hiresbuddy-cli system [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq|auto]
-    (--addr defaults to $LDAC_ADDR)
+           hiresbuddy-cli play <wav> [--addr xx-xx-xx-xx-xx-xx] [--codec ldac|aptxhd] [--quality hq|sq|mq|auto]
+           hiresbuddy-cli system [--addr xx-xx-xx-xx-xx-xx] [--codec ldac|aptxhd] [--quality hq|sq|mq|auto]
+    (--addr defaults to $LDAC_ADDR; --codec to ldac; --quality applies to LDAC only)
     """
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -53,9 +54,17 @@ args.removeFirst()
 var wavPath: String?
 var addr = ProcessInfo.processInfo.environment["LDAC_ADDR"]
 var qualityMode = QualityMode.manual(.sq)
+var codec = CodecKind.ldac
 while !args.isEmpty {
     let arg = args.removeFirst()
     switch arg {
+    case "--codec":
+        guard !args.isEmpty else { die(usage) }
+        switch args.removeFirst() {
+        case "ldac": codec = .ldac
+        case "aptxhd", "aptx-hd": codec = .aptxHD
+        default: die(usage)
+        }
     case "--addr":
         guard !args.isEmpty else { die(usage) }
         addr = args.removeFirst()
@@ -81,8 +90,9 @@ guard let device = IOBluetoothDevice(addressString: address) else { die("bad add
 _ = IOBluetoothDevice.pairedDevices()   // warms up the IOBluetooth/CoreBluetooth bridge
 
 let qualityLabel: String = {
-    if case .manual(let q) = qualityMode { return "\(q)" }
-    return "auto"
+    guard codec == .ldac else { return codec.displayName }
+    if case .manual(let q) = qualityMode { return "LDAC \(q)" }
+    return "LDAC auto"
 }()
 
 let source: PCMSource
@@ -98,13 +108,17 @@ if let wavPath {
     wav = w
     source = w
     sampleRate = w.sampleRate
-    print(String(format: "%@: %d Hz, %.1f s → %@ (%@), LDAC %@",
+    if codec.cappedRate(sampleRate) != sampleRate {   // no resampler: the file would play at the wrong speed
+        die("\(wavPath): \(codec.displayName) runs at 44.1/48 kHz only, the file is \(sampleRate.rawValue) Hz", code: 65)
+    }
+    print(String(format: "%@: %d Hz, %.1f s → %@ (%@), %@",
                  wavPath, w.sampleRate.rawValue, w.duration, device.name ?? "?", address, qualityLabel))
 } else {
     let c: AudioCapture
     do { c = try AudioCapture() } catch {   // at the device's current rate
         die("\(AudioCapture.deviceName): \(error) (install it with driver/build.sh and driver/install.sh)", code: 69)
     }
+    c.limitRates(to: codec.supportedRates)   // aptX HD: an 88.2/96 kHz device is set to 48 kHz
     sampleRate = LDACSampleRate(rawValue: c.sampleRate) ?? .hz48000
     let s = OutputDeviceSwitcher()
     guard let hiresBuddy = s.deviceID(named: AudioCapture.deviceName) else { die("\(AudioCapture.deviceName) vanished", code: 69) }
@@ -114,7 +128,7 @@ if let wavPath {
     meter = m
     switcher = s
     source = m
-    print(String(format: "system audio → %@: %d Hz → %@ (%@), LDAC %@",
+    print(String(format: "system audio → %@: %d Hz → %@ (%@), %@",
                  AudioCapture.deviceName, sampleRate.rawValue, device.name ?? "?", address, qualityLabel))
 }
 
@@ -134,7 +148,7 @@ if let wavPath {
 
 let session = HBAVDTPSession(device: device, helper: HBTransportHelperClient())
 session.logHandler = { printError("session: \($0)") }
-let streamer = Streamer(session: session, sampleRate: sampleRate, quality: .sq)
+let streamer = Streamer(session: session, codec: codec, sampleRate: sampleRate, quality: .sq)
 streamer.qualityMode = qualityMode
 // system mode: follow the player's rate (VOX & co. switch it per track)
 capture?.onRateChange = { hz in
@@ -149,7 +163,7 @@ capture?.onVolumeChange { v in printError(String(format: "volume %.2f", v)) }
 
 streamer.onStats = { s in
     let level = meter.map { String(format: "  peak %.0f dBFS", $0.takePeakDBFS()) } ?? ""
-    let q = s.autoQuality ? "auto:\(s.quality)" : "\(s.quality)"
+    let q = codec != .ldac ? s.codecName : s.autoQuality ? "auto:\(s.quality)" : "\(s.quality)"
     print(String(format: "%5.0fs  %@  %d Hz  %4d kbit/s  packets %6d  buffer %.2fs  drops %d  write errors %d  backpressure %d  overflows %d  backlog %d B",
                  s.uptime, q, s.sampleRate, s.bitrateKbps, s.packets, s.bufferSeconds, s.dropEvents,
                  s.writeErrors, s.backpressureTicks, s.inputOverflows, s.backlogBytes) + level)

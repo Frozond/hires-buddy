@@ -16,7 +16,8 @@ import os
 /// (VOX, Audirvana, Music with lossless) change it per track. While capturing, a listener on the nominal rate follows
 /// it: `onRateChange` gets the new rate (the stream reconfigures to it). Only a rate the stream cannot carry is
 /// changed by us: above 96 kHz the device is set to 96 000, any other rate outside 44.1/48/88.2/96 kHz to 48 000; if
-/// that fails, `lastError` is set and the `onFailure` handler is called.
+/// that fails, `lastError` is set and the `onFailure` handler is called. `limitRates` narrows the set for a codec that
+/// cannot carry them all (aptX HD: 44.1/48 kHz — 88.2/96 kHz and above are set to 48 000).
 public final class AudioCapture: PCMSource, RateFollowingSource {
     public static let deviceName = "HiRes Buddy"
 
@@ -26,6 +27,8 @@ public final class AudioCapture: PCMSource, RateFollowingSource {
     /// Main queue: the device's rate changed to this (already one of 44.1/48/88.2/96 kHz) while capturing.
     public var onRateChange: ((Int) -> Void)?
     static let streamableRates: Set<Int> = [44_100, 48_000, 88_200, 96_000]
+    /// The rates the stream can carry now (`limitRates`).
+    private var allowedRates = AudioCapture.streamableRates
     private var rateListener: AudioObjectPropertyListenerBlock?
     private var failureHandler: (@MainActor (any Error) -> Void)?
     private var ioProcID: AudioDeviceIOProcID?
@@ -80,18 +83,35 @@ public final class AudioCapture: PCMSource, RateFollowingSource {
         return AudioObjectGetPropertyData(id, &address, 0, nil, &size, &rate) == noErr ? rate : nil
     }
 
-    /// What to stream for a device rate: the rate itself when the stream can carry it; else the rate the device has to
-    /// be set to (`setDevice`): 96 000 above 96 kHz, 48 000 for anything else.
-    static func followRate(deviceRate: Float64) -> (streamRate: Int, setDevice: Bool) {
+    /// What to stream for a device rate: the rate itself when the stream can carry it (`allowed`); else the rate the
+    /// device has to be set to (`setDevice`): 96 000 above 96 kHz when allowed, 48 000 for anything else.
+    static func followRate(deviceRate: Float64, allowed: Set<Int> = streamableRates) -> (streamRate: Int, setDevice: Bool) {
         let hz = Int(deviceRate.rounded())
-        if Float64(hz) == deviceRate, streamableRates.contains(hz) { return (hz, false) }
-        return (deviceRate > 96_000 ? 96_000 : 48_000, true)
+        if Float64(hz) == deviceRate, allowed.contains(hz) { return (hz, false) }
+        return (deviceRate > 96_000 && allowed.contains(96_000) ? 96_000 : 48_000, true)
+    }
+
+    /// Keeps the captured rate within `rates` (Hz; the codec's, e.g. aptX HD's 44.1/48 kHz): a device rate outside
+    /// them is set to 48 000 (96 000 above 96 kHz when allowed). While capturing the change goes through
+    /// `onRateChange` as any rate change; before `start`, `sampleRate` is updated directly.
+    public func limitRates(to rates: Set<Int>) {
+        let allowed = rates.intersection(Self.streamableRates)
+        allowedRates = allowed.isEmpty ? Self.streamableRates : allowed
+        if ioProcID != nil { return rateChanged() }
+        guard let current = Self.nominalRate(device) else { return }
+        let (rate, setDevice) = Self.followRate(deviceRate: current, allowed: allowedRates)
+        if setDevice, current != Float64(rate) {
+            log.info("device rate \(current) Hz cannot be streamed: setting \(rate) Hz")
+            let status = Self.setNominalRate(device, Float64(rate))
+            if status != noErr { log.error("cannot set the sample rate to \(rate) Hz (status \(status))") }
+        }
+        sampleRate = rate
     }
 
     /// Main queue: the device's nominal rate changed (or may have, at start).
     private func rateChanged() {
         guard ioProcID != nil, let actual = Self.nominalRate(device) else { return }
-        let (rate, setDevice) = Self.followRate(deviceRate: actual)
+        let (rate, setDevice) = Self.followRate(deviceRate: actual, allowed: allowedRates)
         if setDevice {
             log.info("device rate \(actual) Hz cannot be streamed: setting \(rate) Hz")
             let status = Self.setNominalRate(device, Float64(rate))

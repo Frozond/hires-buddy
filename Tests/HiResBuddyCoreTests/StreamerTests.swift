@@ -145,7 +145,7 @@ final class StreamerTests: XCTestCase {
     func testSuspendedStreamDiscardsInputWithoutEncoding() throws {
         let h = try Harness()
         let spy = SpyEncoder()
-        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeEncoder: { _, _ in spy })
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { _, _, _ in spy })
         var reports: [StreamStats] = []
         streamer.onStats = { reports.append($0) }
         try streamer.start(source: SineSource(rate: 48000, seconds: 4, preroll: 0))
@@ -356,7 +356,7 @@ final class StreamerTests: XCTestCase {
         let h = try Harness()
         nonisolated(unsafe) var startQuality: LDACQuality?
         let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .sq,
-                                makeEncoder: { rate, q in startQuality = q; return try LDACEncoder(sampleRate: rate, quality: q) },
+                                makeCodec: { _, rate, q in startQuality = q; return try LDACEncoder(sampleRate: rate, quality: q) },
                                 makeLinkSampler: Self.congestedLink(backlog: 20_000))
         streamer.qualityMode = .auto
         var reports: [StreamStats] = []
@@ -378,7 +378,7 @@ final class StreamerTests: XCTestCase {
     func testManualModeIgnoresTheLink() throws {
         let h = try Harness()
         let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq,
-                                makeEncoder: { try LDACEncoder(sampleRate: $0, quality: $1) },
+                                makeCodec: { try LDACEncoder(sampleRate: $1, quality: $2) },
                                 makeLinkSampler: Self.congestedLink(backlog: 20_000))
         var reports: [StreamStats] = []
         streamer.onStats = { reports.append($0) }
@@ -395,7 +395,7 @@ final class StreamerTests: XCTestCase {
     func testManualQualityMidStreamTurnsAutoOff() throws {
         let h = try Harness()
         let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq,
-                                makeEncoder: { try LDACEncoder(sampleRate: $0, quality: $1) },
+                                makeCodec: { try LDACEncoder(sampleRate: $1, quality: $2) },
                                 makeLinkSampler: Self.congestedLink(backlog: 0))
         streamer.qualityMode = .auto
         try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
@@ -413,10 +413,120 @@ final class StreamerTests: XCTestCase {
         _ = h.reader.finish()
     }
 
+    // MARK: - Codecs
+
+    func testStreamerSendsAptXHDPacketsWithoutMediaHeader() throws {
+        let h = try Harness()
+        var kinds: [CodecKind] = []
+        let streamer = Streamer(session: h.session, codec: .aptxHD, sampleRate: .hz48000, quality: .hq,
+                                makeCodec: { kind, _, _ in kinds.append(kind); return FakeAptXCodec() })
+        var reports: [StreamStats] = []
+        streamer.onStats = { reports.append($0) }
+        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
+        spin(1.3)
+        streamer.stop()
+        let packets = h.reader.finish()
+
+        XCTAssertEqual(kinds, [.aptxHD])
+        XCTAssertEqual(h.session.startedCodec?.isAptXHD, true, "the session negotiates aptX HD")
+        XCTAssertEqual(h.session.startedBit, LDACSampleRate.hz48000.avdtpBit)
+        XCTAssertGreaterThan(packets.count, 50)
+        XCTAssertTrue(packets.allSatisfy { $0.count == 12 + 192 && $0[0] == 0x80 && $0[1] == 0x60 },
+                      "12-byte RTP header, payload type 0x60, then the codewords")
+        XCTAssertTrue(packets.allSatisfy { $0[12] == 0xAB }, "byte 12 is the first payload byte: no media payload header")
+        let seqs = packets.map { UInt16($0[2]) << 8 | UInt16($0[3]) }
+        XCTAssertEqual(seqs, (0..<seqs.count).map { UInt16($0) })
+        let stamps = packets.map { $0[4..<8].reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
+        XCTAssertEqual(Set(zip(stamps.dropFirst(), stamps).map { $0 &- $1 }), [UInt32(32 * 4)], "timestamp in samples")
+        XCTAssertEqual(streamer.stats.codecName, "aptX HD")
+        XCTAssertEqual(reports.last?.codecName, "aptX HD")
+        XCTAssertEqual(reports.last?.nominalBitrateKbps, 576)
+        XCTAssertEqual(reports.last?.autoQuality, false)
+    }
+
+    func testRealAptXHDEncoderFillsTheMediaPacket() throws {
+        let h = try Harness()
+        let streamer = Streamer(session: h.session, codec: .aptxHD, sampleRate: .hz48000, quality: .hq)
+        try streamer.start(source: SineSource(rate: 48000, seconds: 1.5, preroll: 0.3))
+        spin(1.0)
+        streamer.stop()
+        let packets = h.reader.finish()
+        XCTAssertGreaterThan(packets.count, 30)
+        XCTAssertTrue(packets.allSatisfy { $0.count == 12 + 111 * 6 }, "111 codewords after the RTP header")
+        let stamps = packets.map { $0[4..<8].reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
+        XCTAssertEqual(Set(zip(stamps.dropFirst(), stamps).map { $0 &- $1 }), [UInt32(111 * 4)])
+    }
+
+    func testAptXHDRateIsCappedTo48k() throws {
+        let h = try Harness()
+        var rates: [LDACSampleRate] = []
+        let streamer = Streamer(session: h.session, codec: .aptxHD, sampleRate: .hz96000, quality: .hq,
+                                makeCodec: { _, rate, _ in rates.append(rate); return FakeAptXCodec() })
+        XCTAssertEqual(streamer.sampleRate, .hz48000, "aptX HD runs at 44.1/48 kHz only")
+        try streamer.start(source: SineSource(rate: 48000, seconds: 3, preroll: 0.3))
+        XCTAssertEqual(h.session.startedBit, LDACSampleRate.hz48000.avdtpBit)
+        spin(0.3)
+        streamer.reconfigure(sampleRate: .hz88200)
+        streamer.reconfigure(sampleRate: .hz96000)
+        XCTAssertEqual(streamer.sampleRate, .hz48000)
+        XCTAssertEqual(h.session.reconfiguredBits, [], "already at 48 kHz: nothing to renegotiate")
+        streamer.reconfigure(sampleRate: .hz44100)
+        XCTAssertEqual(h.session.reconfiguredBits, [LDACSampleRate.hz44100.avdtpBit])
+        XCTAssertEqual(streamer.sampleRate, .hz44100)
+        spin(0.5)
+        streamer.reconfigure(sampleRate: .hz96000)                 // back up: capped to 48 kHz, which aptX HD can do
+        XCTAssertEqual(h.session.reconfiguredBits, [LDACSampleRate.hz44100.avdtpBit, LDACSampleRate.hz48000.avdtpBit])
+        XCTAssertEqual(streamer.sampleRate, .hz48000)
+        streamer.stop()
+        _ = h.reader.finish()
+        XCTAssertEqual(rates, [.hz48000, .hz44100, .hz48000])
+    }
+
+    func testCodecSwitchMidStreamRenegotiatesWithoutStopping() throws {
+        let h = try Harness()
+        h.session.reopensTransport = true
+        var kinds: [CodecKind] = []
+        let streamer = Streamer(session: h.session, sampleRate: .hz96000, quality: .hq, makeCodec: { kind, rate, q in
+            kinds.append(kind)
+            return kind == .ldac ? try LDACEncoder(sampleRate: rate, quality: q) : FakeAptXCodec()
+        })
+        streamer.qualityMode = .auto
+        var states: [HBSessionState] = []
+        streamer.onStateChange = { state, _ in states.append(state) }
+        let source = SineSource(rate: 96000, seconds: 4, preroll: 0.3)
+        try streamer.start(source: source)
+        spin(1.0)
+        XCTAssertTrue(streamer.isAutoQualityActive)
+        let before = h.reader.count
+        XCTAssertGreaterThan(before, 50)
+
+        source.switchRate(to: 48000)                        // as the capture does once limited to aptX HD's rates
+        streamer.switchCodec(to: .aptxHD)
+        XCTAssertEqual(h.session.switchedCodecs.map(\.isAptXHD), [true])
+        XCTAssertEqual(streamer.codec, .aptxHD)
+        XCTAssertEqual(streamer.sampleRate, .hz48000, "capped for aptX HD")
+        XCTAssertFalse(streamer.isAutoQualityActive, "Auto is LDAC-only")
+        XCTAssertEqual(streamer.qualityMode, .auto, "the mode is kept for a switch back")
+        spin(1.5)
+        XCTAssertFalse(h.session.stopCalled, "the session is never stopped")
+        streamer.stop()
+        let old = h.reader.finish()
+        let new = h.session.reopenedReader?.finish() ?? []
+        XCTAssertEqual(kinds, [.ldac, .aptxHD])
+        XCTAssertEqual(h.session.negotiatedSampleRateBit, LDACSampleRate.hz48000.avdtpBit)
+        XCTAssertEqual(states, [.streaming, .suspended, .streaming, .closed])
+        XCTAssertGreaterThan(new.count, 50, "aptX HD packets go to the new transport")
+        XCTAssertTrue(new.allSatisfy { $0.count == 12 + 192 && $0[12] == 0xAB })
+        let seqs = (old + new).map { UInt16($0[2]) << 8 | UInt16($0[3]) }
+        XCTAssertEqual(seqs, (0..<seqs.count).map { UInt16($0) }, "the RTP sequence continues")
+        XCTAssertEqual(streamer.stats.codecName, "aptX HD")
+        XCTAssertEqual(streamer.stats.sampleRate, 48000)
+    }
+
     private func peakSeenByEncoder(gain: Float) throws -> Float {
         let h = try Harness()
         let spy = SpyEncoder()
-        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeEncoder: { _, _ in spy })
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { _, _, _ in spy })
         streamer.gain = gain
         try streamer.start(source: SineSource(rate: 48000, seconds: 0.2, preroll: 0.2))
         spin(0.3)
@@ -479,10 +589,25 @@ private final class FakeSession: HBAVDTPSession {
     override var negotiatedSampleRateBit: UInt8 { negotiatedBit }
     override var reconfiguring: Bool { busy }
 
-    override func start(withSampleRateBit sfBit: UInt8) {
+    private(set) var startedCodec: HBCodecConfig?
+    private(set) var switchedCodecs: [HBCodecConfig] = []
+
+    override func start(withCodec codec: HBCodecConfig, sampleRateBit sfBit: UInt8) {
+        startedCodec = codec
         startedBit = sfBit
         negotiatedBit = sfBit
         move(to: holdsInConnecting ? .connecting : .streaming)
+    }
+
+    /// As the real session: Suspended at once (CLOSE), Streaming 0.3 s later on the new codec — on a new socket under
+    /// the same fd number when `reopensTransport` is set.
+    override func switchCodec(to codec: HBCodecConfig, sampleRateBit sfBit: UInt8) {
+        guard fakeState == .streaming, !busy else { return }
+        switchedCodecs.append(codec)
+        busy = true
+        pendingBit = sfBit
+        move(to: .suspended)
+        perform(#selector(finishReconfigure), with: nil, afterDelay: 0.3)
     }
 
     /// As the real session: Suspended at once (SUSPEND), Streaming 0.3 s later at the new rate.
@@ -663,8 +788,11 @@ private final class BrokenSource: PCMSource {
 }
 
 /// Records the loudest sample it was given; never produces a packet.
-private final class SpyEncoder: PacketEncoder, @unchecked Sendable {
+private final class SpyEncoder: AudioCodec, QualityAdjustable, @unchecked Sendable {
+    let kind = CodecKind.ldac
     let samplesPerFrame = 128
+    let nominalBitrateKbps = 990
+    func flush() throws -> EncodedPacket? { nil }
     private(set) var quality = LDACQuality.hq
     private let lock = NSLock()
     private var blockCount = 0
@@ -682,4 +810,19 @@ private final class SpyEncoder: PacketEncoder, @unchecked Sendable {
         }
         return nil
     }
+}
+
+/// aptX HD-shaped: every 128-frame block becomes one packet of 32 codewords (192 bytes, first byte 0xAB).
+private final class FakeAptXCodec: AudioCodec, @unchecked Sendable {
+    let kind = CodecKind.aptxHD
+    let samplesPerFrame = 4
+    let nominalBitrateKbps = 576
+
+    func encode(_ pcm: UnsafeBufferPointer<Float>) throws -> EncodedPacket? {
+        let codewords = pcm.count / 8
+        return EncodedPacket(frames: codewords, bytes: [0xAB] + [UInt8](repeating: 0x11, count: codewords * 6 - 1),
+                             hasMediaHeader: false)
+    }
+
+    func flush() throws -> EncodedPacket? { nil }
 }
