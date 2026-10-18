@@ -99,5 +99,21 @@ class HciReportTests(unittest.TestCase):
         tk = [e for e in events if e.kind == "app-takeover"][:1]
         self.assertEqual(hci.split_streams(tk), [(0, 1)])
 
+    def testABRStepsAndTheAppStreamingAndStoppedLines(self):
+        r = run("abr.log")
+        self.assertTrue(r["anchored"])
+        self.assertEqual(r["window_label"], "stream start")  # the app's `streaming:` line, not a guess
+        self.assertAlmostEqual(r["first_retry_s"], 10.5, places=2)  # from 16:00:03
+        self.assertEqual(len(r["retries"]), 1)  # the one after `stopped` is outside
+        self.assertAlmostEqual((r["stream_end"] - r["stream_start"]).total_seconds(), 57.0, places=2)
+        # ABR: hq→q0, q0→q1 down; q1→q0, q0→sq up; the controller's sq→mq down; the drop-ceiling line is neither
+        self.assertEqual((r["downs"], r["ups"]), (3, 2))
+        kinds = [e.kind for e in r["events"]]
+        self.assertIn("auto-other", kinds)
+        self.assertEqual(kinds.count("app-streaming"), 1, "the session's 'reconfigured: streaming' is not the app's line")
+        self.assertIn("app-stopped", kinds)
+        self.assertIn("auto step-downs: 3, step-ups: 2", hci.render(r))
+
+
 if __name__ == "__main__":
     unittest.main()

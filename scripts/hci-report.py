@@ -30,10 +30,12 @@ class Event:
 def classify(sub, cat, msg):
     """Return a kind string or None."""
     if sub == "HiResBuddy":
-        if "auto quality:" in msg:
-            m = re.search(r"auto quality:\s*(\w+)\s*(?:→|->)\s*(\w+)", msg)
+        # "auto quality: hq → sq …" (the fallback controller) and "auto quality (ABR): sq → q0 …" (Sony's ABR,
+        # whose ladder adds q0 = 492 and q1 = 396 kbps between sq and mq)
+        if re.search(r"auto quality(?: \(ABR\))?:", msg):
+            m = re.search(r"auto quality(?: \(ABR\))?:\s*(\w+)\s*(?:→|->)\s*(\w+)", msg)
             if m:
-                order = {"sq": 0, "mq": 1, "hq": 2}
+                order = {"mq": 0, "q1": 1, "q0": 2, "sq": 3, "hq": 4}
                 x, y = m.groups()
                 if x in order and y in order:
                     return "auto-down" if order[y] < order[x] else "auto-up"
@@ -41,6 +43,8 @@ def classify(sub, cat, msg):
         # end / restore patterns first, so "streaming" never shadows them
         if re.match(r"disable\b", msg):
             return "app-disable"
+        if cat == "app" and re.match(r"stopped\b", msg):
+            return "app-stopped"
         if "reconnect for system audio" in msg:
             return "app-sysaudio"
         if "restore:" in msg:
@@ -53,7 +57,7 @@ def classify(sub, cat, msg):
             return "app-attempt"
         if "endpoint seid" in msg:
             return "app-endpoint"
-        if re.match(r"streaming\b", msg):
+        if cat == "app" and re.match(r"streaming\b", msg):
             return "app-streaming"
         return None
     if sub != "com.apple.bluetooth":
@@ -112,15 +116,16 @@ def infer_addr(events):
     return cnt.most_common(1)[0][0] if cnt else None
 
 
-ENDS = ("app-disable", "app-sysaudio")
+ENDS = ("app-disable", "app-sysaudio", "app-stopped")
 
 
 def split_streams(events):
     """Index ranges (start, stop) of stream segments. The app logs `enable:` before its AVDTP session
     logs `taking over`, so a segment opens at an `enable:`; a `taking over` opens one only when no segment
     is open (a log that starts mid-enable, or a takeover after the previous stream ended) and never splits
-    a segment from its own `enable:`. A segment runs up to and including the next disable /
-    reconnect-for-system-audio, or up to the next `enable:`."""
+    a segment from its own `enable:`. A segment runs up to and including the next disable / `stopped` /
+    reconnect-for-system-audio, or up to the next `enable:`. The app's `streaming:` line (its stream is up)
+    anchors the stream window when present."""
     segs, cur = [], None
     for i, e in enumerate(events):
         if e.kind == "app-enable":

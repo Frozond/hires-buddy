@@ -1,0 +1,17 @@
+Timestamp               Ty Process[PID:TID]
+2026-10-18 16:00:00.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] enable: WH-1000XM4 38:18:4c:aa:bb:cc, LDAC, auto
+2026-10-18 16:00:00.500 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] taking over: dropping the baseband link
+2026-10-18 16:00:01.000 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] signaling attempt 1/10: opening PSM 0x19
+2026-10-18 16:00:01.600 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] endpoint seid=3: LDAC rates=0x3c modes=0x07
+2026-10-18 16:00:02.000 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] reconfigured: streaming LDAC rate 0x10 mode 0x01
+2026-10-18 16:00:03.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] streaming: LDAC 48000 Hz, auto
+2026-10-18 16:00:13.500 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] AVDTP_Connect(38:18:4c:aa:bb:cc)
+2026-10-18 16:00:13.600 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] AVDTP_CONNECT_CFM(result= STATUS 559)
+2026-10-18 16:00:20.000 If HiResBuddy[4021:9b2] [HiResBuddy:stream] auto quality (ABR): hq → q0 (TX depth 6: overdue 0, backlog 0 B, backpressure 3, drops 1, sink delay 0 ms)
+2026-10-18 16:00:20.000 If HiResBuddy[4021:9b2] [HiResBuddy:stream] auto quality (ABR): pacer drop at hq: at most sq for 60 s
+2026-10-18 16:00:21.000 If HiResBuddy[4021:9b2] [HiResBuddy:stream] auto quality (ABR): q0 → q1 (TX depth 5: overdue 5, backlog 0 B, backpressure 3, drops 1, sink delay 0 ms)
+2026-10-18 16:00:30.000 If HiResBuddy[4021:9b2] [HiResBuddy:stream] auto quality (ABR): q1 → q0 (TX depth 0: overdue 0, backlog 0 B, backpressure 3, drops 1, sink delay 0 ms)
+2026-10-18 16:00:34.000 If HiResBuddy[4021:9b2] [HiResBuddy:stream] auto quality (ABR): q0 → sq (TX depth 0: overdue 0, backlog 0 B, backpressure 3, drops 1, sink delay 0 ms)
+2026-10-18 16:00:50.000 If HiResBuddy[4021:9b2] [HiResBuddy:stream] auto quality: sq → mq (backlog 0 B, backpressure 90, drops 1, write errors 0, queued 0.30 s)
+2026-10-18 16:01:00.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] stopped: failed, headphones left
+2026-10-18 16:01:05.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] AVDTP_Connect(38:18:4c:aa:bb:cc)
