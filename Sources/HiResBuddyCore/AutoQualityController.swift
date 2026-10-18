@@ -10,82 +10,111 @@ public enum QualityMode: Equatable, Hashable, Codable, Sendable {
 /// Steps the LDAC quality down when the link cannot keep up and back up after a quiet minute.
 ///
 /// Down one step (hq → sq → mq) when any of these shows a struggling link:
+/// - the pacer dropped the backlog (`dropEvents` grew: the sender stalled) — at once;
+/// - the write-error count grew — at once;
 /// - the send backlog (`SO_NWRITE`) is above 16 384 bytes (≈130 ms at 990 kbps) in ≥ 3 samples within the last 2 s;
 /// - the backpressure-tick count (EAGAIN/ENOBUFS from `write()`) grew in ≥ 3 samples within the last 2 s;
-/// - the write-error count grew;
-/// - the audio queued in the sender stayed above the pre-roll target + 0.25 s for ≥ 2 s.
-/// SO_NWRITE may always read 0 on the production transport (a unix socket reports nothing), so the other three
-/// signals carry the decision there.
+/// - the audio queued in the sender stayed above `queueTarget` + 0.25 s for ≥ 2 s.
+/// SO_NWRITE may always read 0 on the production transport (a unix socket reports nothing), so the other signals
+/// carry the decision there.
 ///
-/// Up one step after 60 s in a row of quiet samples (backlog under 4 096 bytes, no new backpressure or write errors,
-/// queue under its threshold); at most one step up per 60 s, and none within 20 s of a step down.
+/// After a step down, 5 s pass before the next one (packets encoded at the old bitrate are still queued and keep
+/// the transport busy); only write-error growth cuts that hold short. For 1 s after `streamRestarted()` (sending
+/// started or resumed) backlog and backpressure are not evidence: the pre-roll goes out as a burst.
 ///
-/// Feed it the samples of one stream in time order (`LinkSample.at` on the same clock as `now`). Not thread-safe.
+/// Up one step after 60 s in a row of quiet samples (backlog under 4 096 bytes, no new backpressure, drops or write
+/// errors, queue under its threshold); at most one step up per 60 s, and none within 20 s of a step down.
+///
+/// Samples more than 0.5 s apart (the stream was suspended, or the queue stalled) restart every run: a pause is
+/// neither quiet nor congestion. Feed it the samples of one stream in time order (`LinkSample.at` on the clock of
+/// `now`). Not thread-safe.
 public final class AutoQualityController {
     static let highBacklogBytes = 16_384
     static let badSamplesToStepDown = 3
     static let badSampleWindow: TimeInterval = 2
     static let queueMargin: TimeInterval = 0.25
     static let queueHighFor: TimeInterval = 2
+    static let holdBetweenDowns: TimeInterval = 5
+    static let warmUp: TimeInterval = 1
+    static let maxSampleGap: TimeInterval = 0.5
     static let quietBacklogBytes = 4_096
     static let quietFor: TimeInterval = 60
     static let minUpInterval: TimeInterval = 60
+    /// Defence in depth: a step up already needs a quiet minute that a step down restarts, so this never binds
+    /// today; it keeps the "no step up within 20 s of a step down" rule if the quiet rule is ever shortened.
     static let holdAfterDown: TimeInterval = 20
 
     public private(set) var current: LDACQuality
 
-    /// The clock `LinkSample.at` is taken from; decisions use the samples' own times.
+    /// The clock `LinkSample.at` is taken from; used by `streamRestarted()` to start the warm-up.
     private let now: () -> TimeInterval
-    /// Queued audio above `queueTarget + queueMargin` counts as a link falling behind.
+    /// Steady-state audio queued in the sender when the link keeps up; above it + `queueMargin` counts as falling behind.
     private let queueTarget: TimeInterval
     /// Times of recent samples over `highBacklogBytes` / with new backpressure ticks, within `badSampleWindow`.
     private var highBacklogAt: [TimeInterval] = []
     private var backpressureAt: [TimeInterval] = []
+    /// The previous sample: baseline for the cumulative counters.
     private var last: LinkSample?
     /// Start of the current run of samples with the queue over its threshold.
     private var queueHighSince: TimeInterval?
     /// Start of the current run of quiet samples.
     private var quietSince: TimeInterval?
+    private var warmUntil = -TimeInterval.infinity
     private var lastDownAt = -TimeInterval.infinity
     private var lastUpAt = -TimeInterval.infinity
 
-    /// `queueTarget`: the sender's pre-roll target in seconds (the queue it holds when the link keeps up, plus slack).
-    public init(now: @escaping () -> TimeInterval, start: LDACQuality = .hq, queueTarget: TimeInterval = 0.5) {
+    /// `queueTarget`: the sender's steady-state queue in seconds (its pre-roll minus what goes out at once).
+    public init(now: @escaping () -> TimeInterval, start: LDACQuality = .hq, queueTarget: TimeInterval = 0.25) {
         self.now = now
         self.queueTarget = queueTarget
         current = start
     }
 
+    /// Sending (re)started — first packet, or back from Suspended: restarts every run, keeps `current` and the
+    /// step timers, and ignores backlog/backpressure for the warm-up second.
+    public func streamRestarted() {
+        resetRuns()
+        warmUntil = now() + Self.warmUp
+    }
+
     /// Returns the new quality if it should change, nil to keep `current`.
     public func observe(_ s: LinkSample) -> LDACQuality? {
-        // Counters are cumulative: the first sample is only a baseline (e.g. auto switched on mid-stream).
+        if let last, s.at - last.at > Self.maxSampleGap { resetRuns() }
+        // Counters are cumulative: the first sample of a run is only a baseline (e.g. auto switched on mid-stream).
         let errorsRose = last.map { s.writeErrors > $0.writeErrors } ?? false
+        let dropsRose = last.map { s.dropEvents > $0.dropEvents } ?? false
         let backpressureRose = last.map { s.backpressureTicks > $0.backpressureTicks } ?? false
         last = s
 
+        let holding = s.at - lastDownAt < Self.holdBetweenDowns
+        let warming = s.at < warmUntil
         highBacklogAt.removeAll { s.at - $0 > Self.badSampleWindow }
         backpressureAt.removeAll { s.at - $0 > Self.badSampleWindow }
-        if s.backlogBytes > Self.highBacklogBytes { highBacklogAt.append(s.at) }
-        if backpressureRose { backpressureAt.append(s.at) }
+        if !holding && !warming {
+            if s.backlogBytes > Self.highBacklogBytes { highBacklogAt.append(s.at) }
+            if backpressureRose { backpressureAt.append(s.at) }
+        }
         let queueHigh = s.queuedSeconds > queueTarget + Self.queueMargin
-        if queueHigh { queueHighSince = queueHighSince ?? s.at } else { queueHighSince = nil }
+        if queueHigh && !holding { queueHighSince = queueHighSince ?? s.at } else { queueHighSince = nil }
 
-        if errorsRose
+        let congested = dropsRose
             || highBacklogAt.count >= Self.badSamplesToStepDown
             || backpressureAt.count >= Self.badSamplesToStepDown
-            || queueHighSince.map({ s.at - $0 >= Self.queueHighFor }) == true {
+            || queueHighSince.map({ s.at - $0 >= Self.queueHighFor }) == true
+        if errorsRose || (congested && !holding) {
             quietSince = nil
             guard let lower = Self.step(current, by: 1) else { return nil }
             current = lower
             lastDownAt = s.at
-            // only what the link does at the new bitrate counts towards the next step
+            // only what the link does at the new bitrate, after the hold, counts towards the next step
             highBacklogAt.removeAll()
             backpressureAt.removeAll()
-            queueHighSince = queueHigh ? s.at : nil
+            queueHighSince = nil
             return lower
         }
 
-        guard s.backlogBytes < Self.quietBacklogBytes, !backpressureRose, !queueHigh else {
+        let quiet = s.backlogBytes < Self.quietBacklogBytes && !backpressureRose && !dropsRose && !queueHigh
+        guard quiet else {
             quietSince = nil
             return nil
         }
@@ -99,6 +128,14 @@ public final class AutoQualityController {
         lastUpAt = s.at
         quietSince = s.at   // the next step up needs its own quiet minute
         return higher
+    }
+
+    private func resetRuns() {
+        last = nil
+        highBacklogAt.removeAll()
+        backpressureAt.removeAll()
+        queueHighSince = nil
+        quietSince = nil
     }
 
     /// `by` 1 = one step lower quality (hq → sq → mq), -1 = one step higher; nil past either end.

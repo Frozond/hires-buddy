@@ -118,6 +118,7 @@ struct PanelView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func statsBlock(_ s: StreamStats) -> some View {

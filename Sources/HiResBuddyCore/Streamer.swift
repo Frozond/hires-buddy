@@ -239,9 +239,16 @@ private final class SessionDelegateProxy: NSObject, HBAVDTPSessionDelegate, @unc
     }
 }
 
-/// Makes the link sampler for a transport fd; the sampler is called on the stream queue with
-/// (writeErrors, backpressureTicks, queuedSeconds).
-typealias LinkSamplerFactory = @Sendable (Int32) -> (Int, Int, Double) -> LinkSample
+/// The sender's counters handed to the link sampler.
+struct LinkCounters {
+    var writeErrors: Int
+    var backpressureTicks: Int
+    var queuedSeconds: Double
+    var dropEvents: Int
+}
+
+/// Makes the link sampler for a transport fd; the sampler is called on the stream queue.
+typealias LinkSamplerFactory = @Sendable (Int32) -> (LinkCounters) -> LinkSample
 
 /// Everything below runs on `queue` only (state is not locked).
 private final class StreamEngine: @unchecked Sendable {
@@ -298,7 +305,7 @@ private final class StreamEngine: @unchecked Sendable {
     private var windowBytes = 0
     private var windowStart = 0.0
     private let makeLinkSampler: LinkSamplerFactory
-    private var sampleLink: ((Int, Int, Double) -> LinkSample)?
+    private var sampleLink: ((LinkCounters) -> LinkSample)?
     private var linkTimer: DispatchSourceTimer?
     private var lastBacklog = 0
     /// Set while the quality mode is `.auto`.
@@ -310,7 +317,10 @@ private final class StreamEngine: @unchecked Sendable {
         self.sampleRate = sampleRate
         self.makeLinkSampler = makeLinkSampler ?? { fd in
             let monitor = LinkBacklogMonitor(fd: fd, now: { ProcessInfo.processInfo.systemUptime })
-            return { monitor.sample(writeErrors: $0, backpressureTicks: $1, queuedSeconds: $2) }
+            return { c in
+                monitor.sample(writeErrors: c.writeErrors, backpressureTicks: c.backpressureTicks,
+                               queuedSeconds: c.queuedSeconds, dropEvents: c.dropEvents)
+            }
         }
         // Transmission starts 2×lead after the first packet: lead goes out at once (the sink's cushion), and lead
         // stays queued here so that source/scheduling jitter below that is absorbed instead of reaching the sink.
@@ -361,6 +371,7 @@ private final class StreamEngine: @unchecked Sendable {
             queuedFrames = 0
             pending.removeAll(keepingCapacity: true)
             pacerStarted = false
+            autoQuality?.streamRestarted()   // the pause was neither quiet nor congestion (again at the next send)
         }
     }
 
@@ -370,7 +381,9 @@ private final class StreamEngine: @unchecked Sendable {
         case .auto:
             if autoQuality == nil {
                 autoQuality = AutoQualityController(now: { ProcessInfo.processInfo.systemUptime },
-                                                    start: encoder.quality, queueTarget: Self.prerollSeconds)
+                                                    start: encoder.quality,
+                                                    queueTarget: Self.prerollSeconds - Self.leadSeconds)
+                if pacerStarted { autoQuality?.streamRestarted() }
             }
         case .manual(let q):
             autoQuality = nil
@@ -381,14 +394,15 @@ private final class StreamEngine: @unchecked Sendable {
     var isAutoQualityActive: Bool { autoQuality != nil }
 
     /// Every 100 ms while sending: samples the link and, under `.auto`, lets the controller switch the quality.
-    /// Not while suspended (nothing is written then, so the link says nothing).
+    /// Not while suspended or before the first send (nothing is written then, so the link says nothing).
     private func checkLink() {
-        guard isRunning, !paused, let sampleLink else { return }
+        guard isRunning, !paused, pacerStarted, let sampleLink else { return }
         let queuedSeconds = Double(queuedFrames * encoder.samplesPerFrame) / Double(sampleRate)
-        let s = sampleLink(writeErrors, backpressureTicks, queuedSeconds)
+        let s = sampleLink(LinkCounters(writeErrors: writeErrors, backpressureTicks: backpressureTicks,
+                                        queuedSeconds: queuedSeconds, dropEvents: pacer.dropEvents))
         lastBacklog = s.backlogBytes
         guard let auto = autoQuality, let q = auto.observe(s) else { return }
-        log.info("auto quality: \(String(describing: self.encoder.quality), privacy: .public) → \(String(describing: q), privacy: .public) (backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), write errors \(self.writeErrors), queued \(queuedSeconds, format: .fixed(precision: 2)) s)")
+        log.info("auto quality: \(String(describing: self.encoder.quality), privacy: .public) → \(String(describing: q), privacy: .public) (backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), write errors \(self.writeErrors), queued \(queuedSeconds, format: .fixed(precision: 2)) s)")
         setQuality(q)
     }
 
@@ -454,6 +468,7 @@ private final class StreamEngine: @unchecked Sendable {
                 pacer.start()
                 pacerStarted = true
                 framesAtPacerStart = framesSent
+                autoQuality?.streamRestarted()   // the pre-roll goes out as a burst: warm-up
             }
             let drops = pacer.dropEvents
             let due = pacer.shouldSend(framesAlreadySent: framesSent - framesAtPacerStart)

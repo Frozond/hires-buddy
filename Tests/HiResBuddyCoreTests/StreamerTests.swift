@@ -242,9 +242,9 @@ final class StreamerTests: XCTestCase {
     }
 
     private static func congestedLink(backlog: Int) -> LinkSamplerFactory {
-        { _ in { errors, ticks, queued in
-            LinkSample(backlogBytes: backlog, writeErrors: errors, backpressureTicks: ticks, queuedSeconds: queued,
-                       at: ProcessInfo.processInfo.systemUptime)
+        { _ in { c in
+            LinkSample(backlogBytes: backlog, writeErrors: c.writeErrors, backpressureTicks: c.backpressureTicks,
+                       queuedSeconds: c.queuedSeconds, dropEvents: c.dropEvents, at: ProcessInfo.processInfo.systemUptime)
         } }
     }
 
@@ -257,14 +257,16 @@ final class StreamerTests: XCTestCase {
         streamer.qualityMode = .auto
         var reports: [StreamStats] = []
         streamer.onStats = { reports.append($0) }
-        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
-        spin(1.3)
+        try streamer.start(source: SineSource(rate: 48000, seconds: 4, preroll: 0.3))
+        spin(2.6)
         streamer.stop()
         _ = h.reader.finish()
         XCTAssertEqual(startQuality, .hq, "auto starts at the top")
-        XCTAssertEqual(reports.first?.quality, .mq, "a step every 3 congested samples (300 ms)")
-        XCTAssertEqual(reports.first?.autoQuality, true)
-        XCTAssertEqual(reports.first?.backlogBytes, 20_000)
+        XCTAssertEqual(reports.first?.quality, .hq, "1 s warm-up after the first send, then 3 congested samples")
+        XCTAssertEqual(reports.last?.quality, .sq)
+        XCTAssertFalse(reports.contains { $0.quality == .mq }, "the next step waits out the 5 s hold")
+        XCTAssertEqual(reports.last?.autoQuality, true)
+        XCTAssertEqual(reports.last?.backlogBytes, 20_000)
         XCTAssertEqual(streamer.backlogBytes, 20_000)
         XCTAssertEqual(streamer.qualityMode, .auto)
     }

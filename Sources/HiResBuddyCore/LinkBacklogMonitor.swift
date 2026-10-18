@@ -12,14 +12,17 @@ public struct LinkSample: Sendable, Equatable {
     public let backpressureTicks: Int
     /// Audio queued in the sender, not yet written (the stream's `bufferSeconds`).
     public let queuedSeconds: Double
+    /// Cumulative times the pacer dropped the backlog because the sender stalled (the stream's `dropEvents`).
+    public let dropEvents: Int
     public let at: TimeInterval
 
     public init(backlogBytes: Int, writeErrors: Int, backpressureTicks: Int = 0, queuedSeconds: Double = 0,
-                at: TimeInterval) {
+                dropEvents: Int = 0, at: TimeInterval) {
         self.backlogBytes = backlogBytes
         self.writeErrors = writeErrors
         self.backpressureTicks = backpressureTicks
         self.queuedSeconds = queuedSeconds
+        self.dropEvents = dropEvents
         self.at = at
     }
 }
@@ -41,9 +44,10 @@ public final class LinkBacklogMonitor {
         self.now = now
     }
 
-    public func sample(writeErrors: Int, backpressureTicks: Int = 0, queuedSeconds: Double = 0) -> LinkSample {
+    public func sample(writeErrors: Int, backpressureTicks: Int = 0, queuedSeconds: Double = 0,
+                       dropEvents: Int = 0) -> LinkSample {
         LinkSample(backlogBytes: Self.backlog(of: fd), writeErrors: writeErrors, backpressureTicks: backpressureTicks,
-                   queuedSeconds: queuedSeconds, at: now())
+                   queuedSeconds: queuedSeconds, dropEvents: dropEvents, at: now())
     }
 
     static func backlog(of fd: Int32) -> Int {
