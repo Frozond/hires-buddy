@@ -403,7 +403,7 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertFalse(session.stopCalled)
     }
 
-    func testNoHiResCodecFailsFastAndRestores() async {
+    func testNoHiResCodecFailsAfterTakeoverShowsErrorWhileReturning() async {
         var timing = Harness.fastTiming
         timing.reconnectTimeout = 30
         let h = Harness(timing: timing)
@@ -430,6 +430,57 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertEqual(h.directory.defaultOutput, xm4Output.id)
         XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают Hi-Res кодеки"))
         XCTAssertNil(h.controller.statusNote)
+    }
+
+    func testNoHiResCodecBeforeAnyTakeoverFailsFast() async {
+        var timing = Harness.fastTiming
+        timing.reconnectTimeout = 30
+        let h = Harness(timing: timing)
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        let session = h.recorder.sessions[0]
+        session.didTakeOver = false                         // the session paged the headphones itself
+        session.sinkCount = 2
+        session.rates = 0
+        h.directory.devices.append(xm4Output)
+
+        let failedAt = Date()
+        session.move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
+        XCTAssertLessThan(Date().timeIntervalSince(failedAt), 1)
+        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают Hi-Res кодеки"))
+        XCTAssertFalse(h.controller.isReturningHeadphones, "no restore ran: nothing to wait for")
+        XCTAssertEqual(h.directory.defaultOutput, xm4Output.id)
+        XCTAssertNil(h.controller.statusNote)
+        XCTAssertEqual(h.defaults.object(forKey: "ldacRates.\(xm4.id)") as? Int, 0, "the verdict is still cached")
+    }
+
+    func testDeadTransportWithoutTakeoverWaitsForTheReturn() async {
+        var timing = Harness.fastTiming
+        timing.reconnectTimeout = 30
+        let h = Harness(timing: timing)
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        let session = h.recorder.sessions[0]
+        session.didTakeOver = false                         // the session paged the headphones itself
+        session.move(to: .streaming)
+        h.link.connected = [true]                           // link still up: not "the headphones left"
+        session.dropTransportPeer()                         // writes fail: the Streamer ends the stream itself
+        await spin(until: {
+            h.capture.feed(frames: 4800)
+            return h.controller.phase != .streaming
+        })
+        XCTAssertEqual(h.controller.phase, .error("Наушники отключились"))
+        XCTAssertTrue(session.stopCalled, "the Streamer stopped the session: its restore hook ran")
+        XCTAssertTrue(h.controller.isReturningHeadphones, "so the reconnect is waited for")
+        XCTAssertFalse(h.controller.canEnable, "no retry mid-restore")
+        XCTAssertEqual(h.directory.defaultOutput, speakers.id, "first restore: the fallback")
+        XCTAssertEqual(h.controller.statusNote, "возвращаю наушники…")
+
+        h.link.connected = [false, true]
+        h.directory.devices.append(xm4Output)
+        await spin(until: { !h.controller.isReturningHeadphones })
+        XCTAssertFalse(h.controller.isReturningHeadphones)
+        XCTAssertEqual(h.directory.defaultOutput, xm4Output.id, "second restore: the headphones")
     }
 
     func testStreamFailureWithoutTakeoverStillWaitsForTheReturn() async {
@@ -599,11 +650,20 @@ private final class FakeDirectory: AudioDeviceDirectory {
 }
 
 private final class FakeCapture: PCMSource {
+    private var sink: ((UnsafeBufferPointer<Float>) -> Void)?
     private(set) var started = false
     private(set) var stopped = false
     var startError: (any Error)?
     private var failureHandler: (@MainActor (any Error) -> Void)?
-    func start(_ sink: @escaping (UnsafeBufferPointer<Float>) -> Void) { started = true }
+    func start(_ sink: @escaping (UnsafeBufferPointer<Float>) -> Void) {
+        started = true
+        self.sink = sink
+    }
+    /// Pushes `frames` stereo frames of silence into the stream, as the capture callback would.
+    func feed(frames: Int) {
+        let block = [Float](repeating: 0, count: frames * 2)
+        block.withUnsafeBufferPointer { sink?($0) }
+    }
     func stop() { stopped = true }
     func onFailure(_ handler: @escaping @MainActor (any Error) -> Void) { failureHandler = handler }
     @MainActor func fail(_ error: Error) { failureHandler?(error) }
@@ -611,7 +671,7 @@ private final class FakeCapture: PCMSource {
 
 /// Moves only when told to (start stays in Idle); stop goes to Closed. Owns a socketpair as the transport.
 private final class FakeSession: HBAVDTPSession {
-    private let fds: [Int32]
+    private var fds: [Int32]
     private var fakeState = HBSessionState.idle
     private(set) var startedBit: UInt8 = 0
     private(set) var stopCalled = false
@@ -628,12 +688,20 @@ private final class FakeSession: HBAVDTPSession {
         super.init(signaling: HBL2CAPChannel(socketFD: sig[0], name: "fake-signaling")!, transportProvider: { _ in })
     }
 
-    deinit { fds.forEach { close($0) } }
+    deinit { fds.filter { $0 >= 0 }.forEach { close($0) } }
+
+    /// Closes the far end of the transport: the Streamer's writes start failing.
+    func dropTransportPeer() {
+        close(fds[2])
+        fds[2] = -1
+    }
 
     override var state: HBSessionState { fakeState }
     override var discoveredLDACRates: UInt8 { rates }
     override var discoveredSinkCount: UInt { UInt(sinkCount) }
     override var tookOver: Bool { didTakeOver }
+    /// As the real session: restored on any stop, and on a failure after a takeover.
+    override var restoredSystemAudio: Bool { stopCalled || (didTakeOver && fakeState == .failed) }
     override var transportFD: Int32 { fakeState == .streaming || fakeState == .suspended ? fds[1] : -1 }
 
     override func start(withSampleRateBit sfBit: UInt8) {

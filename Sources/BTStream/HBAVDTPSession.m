@@ -203,6 +203,8 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 
 - (BOOL)linkIsUp { return self.linkProbe ? self.linkProbe() : YES; }
 
+- (BOOL)restoredSystemAudio { return _restored; }
+
 - (void)runRestoreHookOnce {
     if (_restored) return;
     _restored = YES;

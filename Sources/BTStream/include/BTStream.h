@@ -151,6 +151,10 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// YES once this session dropped macOS's link (closeConnection in the takeover); never for the test inits. A failure
 /// before that (e.g. HBErrorPrivateAPIUnavailable) leaves the headphones with macOS: there is nothing to wait for.
 @property(readonly) BOOL tookOver;
+/// YES once restoreHook ran (it runs at most once): the headphones are on their way back to macOS. Set before the
+/// Closed/Failed callback whenever the restore was due — after a takeover, or on any stop (stopAndRestoreSystemAudio),
+/// e.g. the app ending a stream whose transport died even though this session paged the headphones itself.
+@property(readonly) BOOL restoredSystemAudio;
 /// Gives A2DP back to macOS; runs at most once, before the Closed/Failed callback: on stopAndRestoreSystemAudio,
 /// and on any failure after a takeover — except when the headphones left on their own (linkProbe says the link is
 /// down) on a Failed HBErrorSinkDisconnected, or on a stop after the stream had been configured: then there is

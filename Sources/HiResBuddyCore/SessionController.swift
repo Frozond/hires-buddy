@@ -68,13 +68,13 @@ public final class SessionController: ObservableObject {
     /// The panel's status line. A failure's text stays the main line even while the headphones are on their way
     /// back to macOS (see `statusNote`); a plain stop shows the return itself.
     public var statusLine: String {
-        if case .error(let message) = phase { return message }
-        if isReturningHeadphones || phase == .stopping { return "Возвращаю наушники системе…" }
         switch phase {
+        case .error(let message): return message
+        case .stopping: return "Возвращаю наушники системе…"
+        case _ where isReturningHeadphones: return "Возвращаю наушники системе…"
         case .off: return selected?.isConnected == true ? "Подключены · системный звук macOS" : "Не подключены"
         case .connecting: return "Подключаю LDAC…"
         case .streaming: return "\(stats?.codecName ?? "LDAC") · поток идёт"
-        case .stopping, .error: return ""   // handled above
         }
     }
 
@@ -304,9 +304,9 @@ public final class SessionController: ObservableObject {
             }
             let left = Self.isSinkDisconnected(err) && !isConnected(address)
             if left { log.info("the headphones left (link down): not waiting for a reconnect") }
-            // The session gives A2DP back on its own failures only after a takeover; a Streamer-side failure
-            // stopped the session, which gives it back regardless.
-            let returning = session?.tookOver == true || !Self.isSessionError(err)
+            // Wait only when the session's restore hook actually ran: on its own failures only after a takeover,
+            // on a stop (the Streamer ending the stream: dead transport, capture failure) regardless of one.
+            let returning = session?.restoredSystemAudio == true
             sessionEnded(failed: true, headphonesLeft: left, returning: returning)
         default:
             break
@@ -316,8 +316,9 @@ public final class SessionController: ObservableObject {
     /// Restores the output at once (usually onto the fallback: the headphones' output is gone during the stream),
     /// then waits for the restore hook's reconnect before restoring again.
     /// `headphonesLeft`: the link is already down and nothing pages it: a short wait for them to come back by
-    /// themselves (already "seen disconnected"). `returning` NO: the session failed before taking the link over —
-    /// the headphones never left macOS, so the output is restored and the stream is over at once.
+    /// themselves (already "seen disconnected"). `returning` NO: the session's restore hook did not run (it failed
+    /// before taking the link over) — the headphones never left macOS, so the output is restored and the stream is
+    /// over at once.
     private func sessionEnded(failed: Bool, headphonesLeft left: Bool = false, returning: Bool = true) {
         guard streamer != nil, !isReturningHeadphones else { return }
         stats = nil
@@ -464,11 +465,6 @@ public final class SessionController: ObservableObject {
     static func isNoHiResCodec(_ err: Error?) -> Bool {
         guard let e = err as NSError? else { return false }
         return e.domain == HBErrorDomain && e.code == HBSessionError.errorNoHiResCodec.rawValue
-    }
-
-    /// An HBAVDTPSession failure (not a Streamer-side StreamFailure).
-    static func isSessionError(_ err: Error?) -> Bool {
-        (err as NSError?)?.domain == HBErrorDomain
     }
 
     /// `describe`, telling apart the HBErrorNoHiResCodec cases the session can see.

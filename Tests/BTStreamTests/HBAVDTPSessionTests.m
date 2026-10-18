@@ -488,12 +488,37 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
     XCTAssertEqual(restored, 0, @"the stream was up and the link is gone: nothing to give back");
 }
 
-- (void)testTookOverOnlyAfterATakeover {
+- (void)testTookOverStaysNoWithoutATakeover {
     XCTAssertFalse(_session.tookOver, @"nothing done yet");
     [self driveToStreaming];
     XCTAssertFalse(_session.tookOver, @"the test init never drops macOS's link");
-    [_session setValue:@YES forKey:@"tookOver"];                       // what closeConnection in a takeover sets
-    XCTAssertTrue(_session.tookOver);
+}
+
+- (void)testRestoredSystemAudioTracksTheRestoreHook {
+    __block int restored = 0;
+    _session.restoreHook = ^{ restored++; };
+    [self driveToStreaming];
+    XCTAssertFalse(_session.restoredSystemAudio);
+    __block BOOL restoredAtCallback = NO;
+    _recorder.onState = ^(HBAVDTPSession *s, HBSessionState state) {
+        if (state == HBSessionClosed) restoredAtCallback = s.restoredSystemAudio;
+    };
+    [_session stopAndRestoreSystemAudio];
+    [_fake reply:HEX(@"82 09")];
+    [_fake reply:HEX(@"92 08")];
+    XCTAssertEqual(_session.state, HBSessionClosed);
+    XCTAssertEqual(restored, 1);
+    XCTAssertTrue(restoredAtCallback, @"already set when the delegate hears Closed");
+}
+
+- (void)testFailureWithoutTakeoverDoesNotRestore {
+    __block int restored = 0;
+    _session.restoreHook = ^{ restored++; };
+    _session.privateAPIPreflight = ^BOOL { return NO; };
+    [_session startWithSampleRateBit:0x10];
+    XCTAssertEqual(_session.state, HBSessionFailed);
+    XCTAssertEqual(restored, 0);
+    XCTAssertFalse(_session.restoredSystemAudio);
 }
 
 - (void)testTookOverStaysNoWhenPreflightFails {
