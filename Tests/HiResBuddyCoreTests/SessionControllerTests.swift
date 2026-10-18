@@ -463,12 +463,12 @@ final class SessionControllerTests: XCTestCase {
         let session = h.recorder.sessions[0]
         session.didTakeOver = false                         // the session paged the headphones itself
         session.move(to: .streaming)
-        h.link.connected = [true]                           // link still up: not "the headphones left"
+        h.link.connected = [true]                           // sticky (one value): link up, not "the headphones left"
         session.dropTransportPeer()                         // writes fail: the Streamer ends the stream itself
         await spin(until: {
-            h.capture.feed(frames: 4800)
+            h.capture.feed(frames: 480)                     // 10 ms of audio per 10 ms tick: real time
             return h.controller.phase != .streaming
-        })
+        }, timeout: 5)
         XCTAssertEqual(h.controller.phase, .error("Наушники отключились"))
         XCTAssertTrue(session.stopCalled, "the Streamer stopped the session: its restore hook ran")
         XCTAssertTrue(h.controller.isReturningHeadphones, "so the reconnect is waited for")
@@ -481,6 +481,31 @@ final class SessionControllerTests: XCTestCase {
         await spin(until: { !h.controller.isReturningHeadphones })
         XCTAssertFalse(h.controller.isReturningHeadphones)
         XCTAssertEqual(h.directory.defaultOutput, xm4Output.id, "second restore: the headphones")
+    }
+
+    func testStreamerFailureWithLinkDownTakesTheLeftBranch() async {
+        var timing = Harness.fastTiming
+        timing.reconnectTimeout = 30
+        let h = Harness(timing: timing)                     // default 5 s short wait
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        let session = h.recorder.sessions[0]
+        session.move(to: .streaming)
+        session.restoreSkipped = true                       // powered off mid-stream: the stop skips the restore
+        h.link.connected = [false]
+        h.capture.fail(HBError.sampleRateChanged(expected: 48000, actual: 96000))   // a StreamFailure, not HB domain
+        XCTAssertTrue(session.stopCalled)
+        guard case .error = h.controller.phase else { return XCTFail("phase \(h.controller.phase)") }
+        XCTAssertTrue(h.controller.isReturningHeadphones, "the short wait, not an immediate end")
+        XCTAssertTrue(h.controller.headphonesLeft)
+        XCTAssertNil(h.controller.statusNote, "nothing is being returned")
+        XCTAssertEqual(h.directory.defaultOutput, speakers.id, "fallback at once")
+
+        h.link.connected = [true]                           // they come back by themselves
+        h.directory.devices.append(xm4Output)
+        await spin(until: { !h.controller.isReturningHeadphones })
+        XCTAssertFalse(h.controller.isReturningHeadphones)
+        XCTAssertEqual(h.directory.defaultOutput, xm4Output.id, "the output is re-applied once they are back")
     }
 
     func testStreamFailureWithoutTakeoverStillWaitsForTheReturn() async {
@@ -679,6 +704,8 @@ private final class FakeSession: HBAVDTPSession {
     var sinkCount = 0
     /// As after a takeover (connected headphones) unless a test says otherwise.
     var didTakeOver = true
+    /// The session skipped its restore hook (link already down at the stop/failure).
+    var restoreSkipped = false
 
     init() {
         var sig: [Int32] = [-1, -1], transport: [Int32] = [-1, -1]
@@ -701,7 +728,9 @@ private final class FakeSession: HBAVDTPSession {
     override var discoveredSinkCount: UInt { UInt(sinkCount) }
     override var tookOver: Bool { didTakeOver }
     /// As the real session: restored on any stop, and on a failure after a takeover.
-    override var restoredSystemAudio: Bool { stopCalled || (didTakeOver && fakeState == .failed) }
+    override var restoredSystemAudio: Bool {
+        !restoreSkipped && (stopCalled || (didTakeOver && fakeState == .failed))
+    }
     override var transportFD: Int32 { fakeState == .streaming || fakeState == .suspended ? fds[1] : -1 }
 
     override func start(withSampleRateBit sfBit: UInt8) {

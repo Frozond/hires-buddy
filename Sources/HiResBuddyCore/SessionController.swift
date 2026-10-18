@@ -302,11 +302,14 @@ public final class SessionController: ObservableObject {
             if Self.isNoHiResCodec(err), let session, session.discoveredSinkCount > 0, session.discoveredLDACRates == 0 {
                 rememberLDACRates(0, for: address)
             }
-            let left = Self.isSinkDisconnected(err) && !isConnected(address)
+            // Wait for the return only when the session's restore hook actually ran: on its own failures only
+            // after a takeover, on a stop (the Streamer ending the stream) unless the link was already down.
+            // No session here is not expected (it lives as long as the streamer): then wait, as stage 1 did.
+            let returning = session?.restoredSystemAudio ?? true
+            // The headphones left on their own (link down): on a sink disconnect, or on any failure whose restore
+            // was skipped (e.g. powered off mid-stream, then a Streamer-side failure). Short wait, then re-apply.
+            let left = (Self.isSinkDisconnected(err) || !returning) && !isConnected(address)
             if left { log.info("the headphones left (link down): not waiting for a reconnect") }
-            // Wait only when the session's restore hook actually ran: on its own failures only after a takeover,
-            // on a stop (the Streamer ending the stream: dead transport, capture failure) regardless of one.
-            let returning = session?.restoredSystemAudio == true
             sessionEnded(failed: true, headphonesLeft: left, returning: returning)
         default:
             break
