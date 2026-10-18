@@ -32,7 +32,7 @@ echo "Writing $log ($when)"
 # (closing the terminal sends SIGHUP to this script only), so every exit path goes through the EXIT trap,
 # and the pid is kept in <dir>/.capture.pid so that a run after a SIGKILL can stop the orphan.
 pidfile="$out/.capture.pid"
-pid=""; sleeper=""; finished=""
+pid=""; sleeper=""; finished=""; launched=""
 
 is_capture() {  # $1 = pid: alive and still our `log stream`, not a reused pid
   ps -p "$1" -o command= 2>/dev/null | grep -q 'log stream --style compact'
@@ -53,28 +53,53 @@ if [ -f "$pidfile" ]; then
     ''|*[!0-9]*) ;;
     *) if is_capture "$old"; then echo "Stopping a stale capture (pid $old) left by an earlier run"; stop_log "$old"; fi ;;
   esac
-  rm -f "$pidfile"
+  rm -f "$pidfile" "$pidfile.tmp"
 fi
+
+read_pidfile() {  # prints the pid recorded by the launcher, waiting up to $1 s for the file
+  local n=0 v
+  while [ "$n" -lt $(( $1 * 10 )) ]; do
+    v=$(sed -n 1p "$pidfile" 2>/dev/null || true)
+    case "$v" in ''|*[!0-9]*) ;; *) echo "$v"; return 0 ;; esac
+    sleep 0.1; n=$((n + 1))
+  done
+  return 1
+}
 
 finish() {
   [ -n "$finished" ] && return 0
   finished=1
-  trap - INT TERM HUP
+  # Ignore (do not reset) the signals while stopping: a second Ctrl-C, a group signal or a hang-up must
+  # not kill the script half-way through and orphan `log`.
+  trap '' INT TERM HUP
   if [ -n "$sleeper" ]; then kill "$sleeper" 2>/dev/null || true; fi
+  # Interrupted between the launch and `pid=$!`: the launcher has written (or is about to write) the file.
+  if [ -z "$pid" ] && [ -n "$launched" ]; then pid=$(read_pidfile 3 || true); fi
   if [ -n "$pid" ]; then
     if alive "$pid"; then sleep 1; stop_log "$pid"; fi
     wait "$pid" 2>/dev/null || true
   fi
-  rm -f "$pidfile"
+  rm -f "$pidfile" "$pidfile.tmp"
 }
+# Both traps are in place before `log` exists, so every exit path after the launch stops it.
 trap 'finish' EXIT
 trap 'exit 0' INT TERM HUP
 
 pred='(subsystem == "com.apple.bluetooth") OR (subsystem == "HiResBuddy")'
-/usr/bin/perl -e 'use POSIX (); POSIX::setsid(); $SIG{INT} = $SIG{TERM} = "DEFAULT"; exec @ARGV' \
+# The launcher records its own pid (= the pid of `log` after exec) right after setsid, before exec, via a
+# temporary file and a rename, so the pid file is never partial.
+launched=1
+HB_PIDFILE="$pidfile" /usr/bin/perl -e '
+  use POSIX ();
+  POSIX::setsid();
+  my $f = $ENV{HB_PIDFILE}; delete $ENV{HB_PIDFILE};
+  open(my $h, ">", "$f.tmp") or die "pid file: $!"; print $h "$$\n"; close($h);
+  rename("$f.tmp", $f) or die "pid file: $!";
+  $SIG{INT} = $SIG{TERM} = $SIG{HUP} = "DEFAULT";
+  exec @ARGV or die "exec: $!"' \
   /usr/bin/log stream --style compact --info --predicate "$pred" > "$log" &
 pid=$!
-echo "$pid" > "$pidfile"
+if ! read_pidfile 5 >/dev/null; then echo "log stream did not start" >&2; exit 1; fi
 if [ "$dur" -gt 0 ]; then
   sleep "$dur" & sleeper=$!
   wait "$sleeper" || true
