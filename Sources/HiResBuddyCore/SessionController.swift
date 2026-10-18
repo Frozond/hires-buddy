@@ -39,6 +39,7 @@ public final class SessionController: ObservableObject {
     private enum Keys {
         static let address = "headphoneAddress"
         static let quality = "defaultQuality"
+        static let qualityMode = "qualityMode"
         /// LDAC sample-rate mask learned from a session, per address; 0 = the session found no LDAC.
         static func ldacRates(_ address: String) -> String { "ldacRates.\(address)" }
     }
@@ -47,10 +48,21 @@ public final class SessionController: ObservableObject {
     @Published public var headphones: [Headphones] = []
     /// Not persisted by itself: an automatic pick must not become the user's choice. See `selectHeadphones`.
     @Published public var selected: Headphones?
+    /// The last manual quality (990/660/330). Setting it chooses `.manual(quality)`.
     @Published public var quality: LDACQuality {
         didSet {
             defaults.set(quality.rawValue, forKey: Keys.quality)
+            if qualityMode != .manual(quality) { qualityMode = .manual(quality) }
             streamer?.quality = quality
+        }
+    }
+    /// Manual quality or Auto (picked by the stream from the link's health); persisted, `.auto` by default.
+    @Published public var qualityMode: QualityMode {
+        didSet {
+            guard qualityMode != oldValue else { return }
+            if let data = try? JSONEncoder().encode(qualityMode) { defaults.set(data, forKey: Keys.qualityMode) }
+            if case .manual(let q) = qualityMode, quality != q { quality = q }
+            streamer?.qualityMode = qualityMode
         }
     }
     @Published public private(set) var stats: StreamStats?
@@ -140,7 +152,14 @@ public final class SessionController: ObservableObject {
         self.installer = installer
         self.timing = timing
         driverInstalled = switcher.deviceID(named: AudioCapture.deviceName) != nil
-        quality = defaults.object(forKey: Keys.quality).flatMap { $0 as? Int }.flatMap(LDACQuality.init) ?? .sq
+        let mode = defaults.data(forKey: Keys.qualityMode).flatMap { try? JSONDecoder().decode(QualityMode.self, from: $0) }
+            ?? .auto
+        qualityMode = mode
+        if case .manual(let q) = mode {
+            quality = q
+        } else {
+            quality = defaults.object(forKey: Keys.quality).flatMap { $0 as? Int }.flatMap(LDACQuality.init) ?? .sq
+        }
     }
 
     // MARK: - Launch
@@ -226,10 +245,11 @@ public final class SessionController: ObservableObject {
         let session = makeSession(device)
         self.session = session
         let streamer = Streamer(session: session, sampleRate: .hz48000, quality: quality)
+        streamer.qualityMode = qualityMode
         streamer.onStats = { [weak self] in self?.stats = $0 }
         streamer.onStateChange = { [weak self] state, err in self?.sessionChanged(state, err) }
         self.streamer = streamer
-        log.info("enable: \(target.name, privacy: .public) \(target.id, privacy: .public), \(String(describing: self.quality), privacy: .public)")
+        log.info("enable: \(target.name, privacy: .public) \(target.id, privacy: .public), \(String(describing: self.qualityMode), privacy: .public)")
         do { try streamer.start(source: capture) } catch {
             self.streamer = nil
             self.session = nil

@@ -22,6 +22,10 @@ public struct StreamStats: Sendable {
     public var discardedFrames: Int
     /// The codec being streamed, for the status line.
     public var codecName: String = "LDAC"
+    /// Quality is picked by `AutoQualityController` (`QualityMode.auto`).
+    public var autoQuality: Bool = false
+    /// The transport's send backlog (SO_NWRITE) at the last link sample; 0 when the socket does not report it.
+    public var backlogBytes: Int = 0
 }
 
 /// Delivers interleaved stereo Float32 in blocks of any size, from any thread (also a real-time one: the
@@ -54,12 +58,32 @@ extension LDACEncoder: PacketEncoder {}
 /// Single-use: the session only starts from Idle, so stream again with a new session and a new Streamer.
 @MainActor
 public final class Streamer {
+    /// The user's quality. Setting it switches to `.manual(quality)`; under `.auto` it keeps the last manual
+    /// choice and `stats.quality` shows what is being encoded.
     public var quality: LDACQuality {
         didSet {
+            if qualityMode != .manual(quality) { qualityMode = .manual(quality) }
             let q = quality
             engine?.queue.async { [engine] in engine?.setQuality(q) }
         }
     }
+
+    /// `.auto`: the stream picks the quality itself from the link's health (`AutoQualityController`, sampled every
+    /// 100 ms), starting at hq when set before `start` and at the current quality when switched on mid-stream.
+    public var qualityMode: QualityMode {
+        didSet {
+            guard qualityMode != oldValue else { return }
+            if case .manual(let q) = qualityMode, quality != q { quality = q }
+            let mode = qualityMode
+            engine?.queue.async { [engine] in engine?.setMode(mode) }
+        }
+    }
+
+    /// The transport's send backlog at the last link sample, as of the last stats report (once per second).
+    public var backlogBytes: Int { stats.backlogBytes }
+
+    /// The engine runs an `AutoQualityController` (for tests).
+    var isAutoQualityActive: Bool { engine.map { e in e.queue.sync { e.isAutoQualityActive } } ?? false }
 
     /// 0…1, applied to the PCM before encoding.
     public var gain: Float = 1 {
@@ -82,6 +106,8 @@ public final class Streamer {
     private let session: HBAVDTPSession
     private let sampleRate: LDACSampleRate
     private let makeEncoder: (LDACSampleRate, LDACQuality) throws -> any PacketEncoder
+    /// Test seam: link sampler for a transport fd (default: `LinkBacklogMonitor`).
+    private let makeLinkSampler: LinkSamplerFactory?
     private var delegateProxy: SessionDelegateProxy?
     private var source: PCMSource?
     private var engine: StreamEngine?
@@ -96,11 +122,14 @@ public final class Streamer {
     }
 
     init(session: HBAVDTPSession, sampleRate: LDACSampleRate, quality: LDACQuality,
-         makeEncoder: @escaping (LDACSampleRate, LDACQuality) throws -> any PacketEncoder) {
+         makeEncoder: @escaping (LDACSampleRate, LDACQuality) throws -> any PacketEncoder,
+         makeLinkSampler: LinkSamplerFactory? = nil) {
         self.session = session
         self.sampleRate = sampleRate
         self.quality = quality
+        qualityMode = .manual(quality)
         self.makeEncoder = makeEncoder
+        self.makeLinkSampler = makeLinkSampler
         stats = StreamStats(packets: 0, dropEvents: 0, bitrateKbps: 0, sampleRate: sampleRate.rawValue,
                             quality: quality, uptime: 0, bufferSeconds: 0, writeErrors: 0,
                             backpressureTicks: 0, inputOverflows: 0, discardedFrames: 0)
@@ -109,7 +138,10 @@ public final class Streamer {
     /// Starts the session; the source is started once the session reports Streaming.
     public func start(source: PCMSource) throws {
         guard self.source == nil else { return }
-        let engine = StreamEngine(encoder: try makeEncoder(sampleRate, quality), sampleRate: sampleRate.rawValue)
+        let startQuality = qualityMode == .auto ? LDACQuality.hq : quality
+        let engine = StreamEngine(encoder: try makeEncoder(sampleRate, startQuality), sampleRate: sampleRate.rawValue,
+                                  makeLinkSampler: makeLinkSampler)
+        engine.setMode(qualityMode)
         engine.gain = max(0, min(1, gain))
         engine.onStats = { [weak self] s in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.publish(s) } }
@@ -207,6 +239,10 @@ private final class SessionDelegateProxy: NSObject, HBAVDTPSessionDelegate, @unc
     }
 }
 
+/// Makes the link sampler for a transport fd; the sampler is called on the stream queue with
+/// (writeErrors, backpressureTicks, queuedSeconds).
+typealias LinkSamplerFactory = @Sendable (Int32) -> (Int, Int, Double) -> LinkSample
+
 /// Everything below runs on `queue` only (state is not locked).
 private final class StreamEngine: @unchecked Sendable {
     let queue = DispatchQueue(label: "hiresbuddy.stream", qos: .userInteractive)
@@ -261,10 +297,21 @@ private final class StreamEngine: @unchecked Sendable {
     private var failingSince: Double?   // first of the current run of failed writes
     private var windowBytes = 0
     private var windowStart = 0.0
+    private let makeLinkSampler: LinkSamplerFactory
+    private var sampleLink: ((Int, Int, Double) -> LinkSample)?
+    private var linkTimer: DispatchSourceTimer?
+    private var lastBacklog = 0
+    /// Set while the quality mode is `.auto`.
+    private var autoQuality: AutoQualityController?
+    private static let linkSampleInterval = DispatchTimeInterval.milliseconds(100)
 
-    init(encoder: any PacketEncoder, sampleRate: Int) {
+    init(encoder: any PacketEncoder, sampleRate: Int, makeLinkSampler: LinkSamplerFactory? = nil) {
         self.encoder = encoder
         self.sampleRate = sampleRate
+        self.makeLinkSampler = makeLinkSampler ?? { fd in
+            let monitor = LinkBacklogMonitor(fd: fd, now: { ProcessInfo.processInfo.systemUptime })
+            return { monitor.sample(writeErrors: $0, backpressureTicks: $1, queuedSeconds: $2) }
+        }
         // Transmission starts 2×lead after the first packet: lead goes out at once (the sink's cushion), and lead
         // stays queued here so that source/scheduling jitter below that is absorbed instead of reaching the sink.
         pacer = StreamPacer(sampleRate: sampleRate, samplesPerFrame: encoder.samplesPerFrame,
@@ -286,14 +333,19 @@ private final class StreamEngine: @unchecked Sendable {
         windowStart = startTime
         sendTimer = makeTimer(every: .milliseconds(4)) { $0.pump() }
         statsTimer = makeTimer(every: .seconds(1), firstAfter: .seconds(1)) { $0.reportStats() }
+        sampleLink = makeLinkSampler(fd)
+        linkTimer = makeTimer(every: Self.linkSampleInterval, firstAfter: Self.linkSampleInterval) { $0.checkLink() }
     }
 
     func stop() {
         isRunning = false
         sendTimer?.cancel()
         statsTimer?.cancel()
+        linkTimer?.cancel()
         sendTimer = nil
         statsTimer = nil
+        linkTimer = nil
+        sampleLink = nil
         fd = -1
         queued.removeAll()
         queuedFrames = 0
@@ -310,6 +362,34 @@ private final class StreamEngine: @unchecked Sendable {
             pending.removeAll(keepingCapacity: true)
             pacerStarted = false
         }
+    }
+
+    /// `.auto` keeps an existing controller (and its history); `.manual` drops it and applies the quality.
+    func setMode(_ mode: QualityMode) {
+        switch mode {
+        case .auto:
+            if autoQuality == nil {
+                autoQuality = AutoQualityController(now: { ProcessInfo.processInfo.systemUptime },
+                                                    start: encoder.quality, queueTarget: Self.prerollSeconds)
+            }
+        case .manual(let q):
+            autoQuality = nil
+            setQuality(q)
+        }
+    }
+
+    var isAutoQualityActive: Bool { autoQuality != nil }
+
+    /// Every 100 ms while sending: samples the link and, under `.auto`, lets the controller switch the quality.
+    /// Not while suspended (nothing is written then, so the link says nothing).
+    private func checkLink() {
+        guard isRunning, !paused, let sampleLink else { return }
+        let queuedSeconds = Double(queuedFrames * encoder.samplesPerFrame) / Double(sampleRate)
+        let s = sampleLink(writeErrors, backpressureTicks, queuedSeconds)
+        lastBacklog = s.backlogBytes
+        guard let auto = autoQuality, let q = auto.observe(s) else { return }
+        log.info("auto quality: \(String(describing: self.encoder.quality), privacy: .public) → \(String(describing: q), privacy: .public) (backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), write errors \(self.writeErrors), queued \(queuedSeconds, format: .fixed(precision: 2)) s)")
+        setQuality(q)
     }
 
     func setQuality(_ q: LDACQuality) {
@@ -435,7 +515,9 @@ private final class StreamEngine: @unchecked Sendable {
             writeErrors: writeErrors,
             backpressureTicks: backpressureTicks,
             inputOverflows: input.overflows,
-            discardedFrames: discardedFrames)
+            discardedFrames: discardedFrames,
+            autoQuality: autoQuality != nil,
+            backlogBytes: lastBacklog)
         windowBytes = 0
         windowStart = now
         onStats?(s)

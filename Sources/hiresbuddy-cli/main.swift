@@ -1,6 +1,6 @@
 // hiresbuddy-cli probe — paired A2DP devices and their LDAC support.
-// hiresbuddy-cli play <wav> [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq] — LDAC playback of a WAV file.
-// hiresbuddy-cli system [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq] — system audio via the HiRes Buddy device.
+// hiresbuddy-cli play <wav> [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq|auto] — LDAC playback of a WAV file.
+// hiresbuddy-cli system [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq|auto] — system audio via the HiRes Buddy device.
 import BTStream
 import Foundation
 import HiResBuddyCore
@@ -20,8 +20,8 @@ func die(_ message: String, code: Int32 = 64) -> Never {
 
 let usage = """
     usage: hiresbuddy-cli probe
-           hiresbuddy-cli play <wav> [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq]
-           hiresbuddy-cli system [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq]
+           hiresbuddy-cli play <wav> [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq|auto]
+           hiresbuddy-cli system [--addr xx-xx-xx-xx-xx-xx] [--quality hq|sq|mq|auto]
     (--addr defaults to $LDAC_ADDR)
     """
 
@@ -52,7 +52,7 @@ guard let command = args.first, command == "play" || command == "system" else { 
 args.removeFirst()
 var wavPath: String?
 var addr = ProcessInfo.processInfo.environment["LDAC_ADDR"]
-var quality = LDACQuality.sq
+var qualityMode = QualityMode.manual(.sq)
 while !args.isEmpty {
     let arg = args.removeFirst()
     switch arg {
@@ -62,9 +62,10 @@ while !args.isEmpty {
     case "--quality":
         guard !args.isEmpty else { die(usage) }
         switch args.removeFirst() {
-        case "hq": quality = .hq
-        case "sq": quality = .sq
-        case "mq": quality = .mq
+        case "hq": qualityMode = .manual(.hq)
+        case "sq": qualityMode = .manual(.sq)
+        case "mq": qualityMode = .manual(.mq)
+        case "auto": qualityMode = .auto
         default: die(usage)
         }
     default:
@@ -78,6 +79,11 @@ let address = addr.lowercased().replacingOccurrences(of: ":", with: "-")
 
 guard let device = IOBluetoothDevice(addressString: address) else { die("bad address \(address)") }
 _ = IOBluetoothDevice.pairedDevices()   // warms up the IOBluetooth/CoreBluetooth bridge
+
+let qualityLabel: String = {
+    if case .manual(let q) = qualityMode { return "\(q)" }
+    return "auto"
+}()
 
 let source: PCMSource
 let sampleRate: LDACSampleRate
@@ -93,7 +99,7 @@ if let wavPath {
     source = w
     sampleRate = w.sampleRate
     print(String(format: "%@: %d Hz, %.1f s → %@ (%@), LDAC %@",
-                 wavPath, w.sampleRate.rawValue, w.duration, device.name ?? "?", address, "\(quality)"))
+                 wavPath, w.sampleRate.rawValue, w.duration, device.name ?? "?", address, qualityLabel))
 } else {
     sampleRate = .hz48000
     let c: AudioCapture
@@ -109,7 +115,7 @@ if let wavPath {
     switcher = s
     source = m
     print(String(format: "system audio → %@: %d Hz → %@ (%@), LDAC %@",
-                 AudioCapture.deviceName, sampleRate.rawValue, device.name ?? "?", address, "\(quality)"))
+                 AudioCapture.deviceName, sampleRate.rawValue, device.name ?? "?", address, qualityLabel))
 }
 
 /// Puts the previous default output back (system mode); safe to call more than once. Called as soon as the stream
@@ -128,16 +134,18 @@ if let wavPath {
 
 let session = HBAVDTPSession(device: device, helper: HBTransportHelperClient())
 session.logHandler = { printError("session: \($0)") }
-let streamer = Streamer(session: session, sampleRate: sampleRate, quality: quality)
+let streamer = Streamer(session: session, sampleRate: sampleRate, quality: .sq)
+streamer.qualityMode = qualityMode
 // The driver already scales its input by its own volume control (dB taper, mute included), so the captured PCM is
 // at the Mac's volume: no extra gain here, or the volume would be applied twice.
 capture?.onVolumeChange { v in printError(String(format: "volume %.2f", v)) }
 
 streamer.onStats = { s in
     let level = meter.map { String(format: "  peak %.0f dBFS", $0.takePeakDBFS()) } ?? ""
-    print(String(format: "%5.0fs  %@  %d Hz  %4d kbit/s  packets %6d  buffer %.2fs  drops %d  write errors %d  backpressure %d  overflows %d",
-                 s.uptime, "\(s.quality)", s.sampleRate, s.bitrateKbps, s.packets, s.bufferSeconds, s.dropEvents,
-                 s.writeErrors, s.backpressureTicks, s.inputOverflows) + level)
+    let q = s.autoQuality ? "auto:\(s.quality)" : "\(s.quality)"
+    print(String(format: "%5.0fs  %@  %d Hz  %4d kbit/s  packets %6d  buffer %.2fs  drops %d  write errors %d  backpressure %d  overflows %d  backlog %d B",
+                 s.uptime, q, s.sampleRate, s.bitrateKbps, s.packets, s.bufferSeconds, s.dropEvents,
+                 s.writeErrors, s.backpressureTicks, s.inputOverflows, s.backlogBytes) + level)
 }
 
 /// Ctrl-C / end of file → stop, then exit once Closed arrives and the restore hook (closeConnection, then

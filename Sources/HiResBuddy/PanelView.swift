@@ -77,18 +77,47 @@ struct PanelView: View {
         }
     }
 
+    /// «990 | 660 | 330 | Авто»: the chosen segment is filled; under Авто the bitrate being streamed is outlined.
     private var qualityPicker: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Picker("Качество", selection: $controller.quality) {
+            HStack(spacing: 2) {
                 ForEach(LDACQuality.allCases, id: \.self) { q in
-                    Text("\(LDACEncoder.nominalBitrate(quality: q, sampleRate: .hz48000))").tag(q)
+                    qualitySegment("\(LDACEncoder.nominalBitrate(quality: q, sampleRate: .hz48000))",
+                                   selected: controller.qualityMode == .manual(q),
+                                   live: controller.qualityMode == .auto && controller.stats?.quality == q) {
+                        controller.qualityMode = .manual(q)
+                    }
+                }
+                qualitySegment("Авто", selected: controller.qualityMode == .auto, live: false) {
+                    controller.qualityMode = .auto
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            .padding(2)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color.secondary.opacity(0.12)))
             .disabled(isBusy)
-            Text("Битрейт, kbps · меняется на лету").font(.caption2).foregroundStyle(.secondary)
+            Text(qualityCaption).font(.caption2).foregroundStyle(.secondary)
         }
+    }
+
+    private var qualityCaption: String {
+        guard controller.qualityMode == .auto else { return "Битрейт, kbps · меняется на лету" }
+        guard let q = controller.stats?.quality else { return "Авто: битрейт по состоянию радиоканала" }
+        return "Авто: сейчас \(LDACEncoder.nominalBitrate(quality: q, sampleRate: .hz48000)) kbps"
+    }
+
+    private func qualitySegment(_ title: String, selected: Bool, live: Bool,
+                                action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.callout.monospacedDigit())
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 3)
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Color.accentColor : Color.clear))
+                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.accentColor, lineWidth: live ? 1.5 : 0))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func statsBlock(_ s: StreamStats) -> some View {

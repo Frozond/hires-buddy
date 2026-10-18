@@ -1,7 +1,7 @@
 import CLDAC
 
 /// Encode quality mode; raw values match `LDACBT_EQMID_*`.
-public enum LDACQuality: Int, CaseIterable, Sendable {
+public enum LDACQuality: Int, CaseIterable, Sendable, Codable {
     case hq = 0, sq = 1, mq = 2
 }
 

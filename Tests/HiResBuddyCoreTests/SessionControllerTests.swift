@@ -168,6 +168,35 @@ final class SessionControllerTests: XCTestCase {
         h.controller.setEnabled(false)
     }
 
+    func testQualityModeDefaultsToAutoAndIsPersisted() {
+        let h = Harness()
+        XCTAssertEqual(h.controller.qualityMode, .auto)
+        h.controller.qualityMode = .manual(.mq)
+        XCTAssertEqual(h.controller.quality, .mq)
+        XCTAssertEqual(h.makeController().qualityMode, .manual(.mq), "survives a relaunch")
+        XCTAssertEqual(h.makeController().quality, .mq)
+        h.controller.qualityMode = .auto
+        XCTAssertEqual(h.makeController().qualityMode, .auto)
+    }
+
+    func testManualQualityDisablesAuto() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        h.recorder.sessions[0].move(to: .streaming)
+        XCTAssertEqual(h.controller.streamer?.qualityMode, .auto)
+        XCTAssertEqual(h.controller.streamer?.isAutoQualityActive, true)
+
+        h.controller.quality = .sq   // the user picks 660
+        XCTAssertEqual(h.controller.qualityMode, .manual(.sq))
+        XCTAssertEqual(h.controller.streamer?.qualityMode, .manual(.sq))
+        XCTAssertEqual(h.controller.streamer?.isAutoQualityActive, false, "the link is no longer observed")
+
+        h.controller.qualityMode = .auto
+        XCTAssertEqual(h.controller.streamer?.isAutoQualityActive, true)
+        h.controller.setEnabled(false)
+    }
+
     func testQuitWaitsForTheHeadphonesBeforeTerminating() async {
         let h = Harness()
         h.controller.refreshHeadphones()

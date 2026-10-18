@@ -241,6 +241,72 @@ final class StreamerTests: XCTestCase {
         }
     }
 
+    private static func congestedLink(backlog: Int) -> LinkSamplerFactory {
+        { _ in { errors, ticks, queued in
+            LinkSample(backlogBytes: backlog, writeErrors: errors, backpressureTicks: ticks, queuedSeconds: queued,
+                       at: ProcessInfo.processInfo.systemUptime)
+        } }
+    }
+
+    func testAutoModeStepsDownOnACongestedLink() throws {
+        let h = try Harness()
+        nonisolated(unsafe) var startQuality: LDACQuality?
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .sq,
+                                makeEncoder: { rate, q in startQuality = q; return try LDACEncoder(sampleRate: rate, quality: q) },
+                                makeLinkSampler: Self.congestedLink(backlog: 20_000))
+        streamer.qualityMode = .auto
+        var reports: [StreamStats] = []
+        streamer.onStats = { reports.append($0) }
+        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
+        spin(1.3)
+        streamer.stop()
+        _ = h.reader.finish()
+        XCTAssertEqual(startQuality, .hq, "auto starts at the top")
+        XCTAssertEqual(reports.first?.quality, .mq, "a step every 3 congested samples (300 ms)")
+        XCTAssertEqual(reports.first?.autoQuality, true)
+        XCTAssertEqual(reports.first?.backlogBytes, 20_000)
+        XCTAssertEqual(streamer.backlogBytes, 20_000)
+        XCTAssertEqual(streamer.qualityMode, .auto)
+    }
+
+    func testManualModeIgnoresTheLink() throws {
+        let h = try Harness()
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq,
+                                makeEncoder: { try LDACEncoder(sampleRate: $0, quality: $1) },
+                                makeLinkSampler: Self.congestedLink(backlog: 20_000))
+        var reports: [StreamStats] = []
+        streamer.onStats = { reports.append($0) }
+        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
+        spin(1.3)
+        XCTAssertFalse(streamer.isAutoQualityActive)
+        streamer.stop()
+        _ = h.reader.finish()
+        XCTAssertEqual(reports.first?.quality, .hq)
+        XCTAssertEqual(reports.first?.autoQuality, false)
+        XCTAssertEqual(reports.first?.backlogBytes, 20_000, "the backlog is reported in manual mode too")
+    }
+
+    func testManualQualityMidStreamTurnsAutoOff() throws {
+        let h = try Harness()
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq,
+                                makeEncoder: { try LDACEncoder(sampleRate: $0, quality: $1) },
+                                makeLinkSampler: Self.congestedLink(backlog: 0))
+        streamer.qualityMode = .auto
+        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
+        spin(0.2)
+        XCTAssertTrue(streamer.isAutoQualityActive)
+        streamer.quality = .sq
+        XCTAssertEqual(streamer.qualityMode, .manual(.sq))
+        XCTAssertFalse(streamer.isAutoQualityActive)
+        streamer.qualityMode = .auto
+        XCTAssertTrue(streamer.isAutoQualityActive)
+        streamer.qualityMode = .manual(.mq)
+        XCTAssertEqual(streamer.quality, .mq)
+        XCTAssertFalse(streamer.isAutoQualityActive)
+        streamer.stop()
+        _ = h.reader.finish()
+    }
+
     private func peakSeenByEncoder(gain: Float) throws -> Float {
         let h = try Harness()
         let spy = SpyEncoder()
