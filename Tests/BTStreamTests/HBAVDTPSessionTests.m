@@ -569,6 +569,73 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
                                                 @(HBSessionSuspended), @(HBSessionStreaming) ]));
 }
 
+/// DISCOVER → SBC, AAC, LDAC (seid 3), aptX HD 44.1/48 stereo (seid 4) → SET_CONFIGURATION for aptX HD at 48 kHz on
+/// seid 4 → OPEN → transport → START.
+- (void)driveAptXHDToStreaming {
+    [_session startWithCodec:HBCodecConfig.aptxHD sampleRateBit:0x10];
+    XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPDiscover);
+    [_fake reply:HEX(@"12 01 04 08 08 08 0c 08 10 08 14 08 18 08")];
+    [_fake reply:HEX(@"22 02 01 00 07 06 00 00 ff ff 02 35")];
+    [_fake reply:HEX(@"32 02 01 00 07 08 00 02 c0 01 8c 84 e2 00 04 02 02 00")];
+    [_fake reply:HEX(@"42 02 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00")];   // LDAC: not asked for
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"50 02 10"), @"LDAC skipped, next endpoint queried");
+    [_fake reply:HEX(@"52 02 01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00")];
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"60 03 10 04 01 00 07 0d 00 ff d7 00 00 00 24 00 12 00 00 00 00"));
+    [_fake reply:HEX(@"62 03")];
+    XCTAssertEqual(_session.state, HBSessionConfigured);
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"70 06 10"));
+    [_fake reply:HEX(@"72 06")];
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"80 07 10"));
+    [_fake reply:HEX(@"82 07")];
+}
+
+- (void)testSessionNegotiatesAptXHDWhenRequested {
+    [self driveAptXHDToStreaming];
+    XCTAssertEqual(_session.state, HBSessionStreaming);
+    XCTAssertEqual(_session.transportFD, _providedFD);
+    XCTAssertEqual(_session.negotiatedSampleRateBit, 0x10);
+    XCTAssertEqualObjects(_session.negotiatedCodec, [HBCodecConfig aptxHDWithSampleRateBit:0x10 channelModeBit:0x02]);
+    XCTAssertEqual(_session.discoveredLDACRates, 0x3c);
+    XCTAssertEqual(_session.discoveredAptXHDRates, 0x30);
+    XCTAssertEqual(_session.discoveredAptXHDChannelModes, 0x02);
+    XCTAssertEqualObjects(_session.discoveredCapabilities, (@{ @"ldacRates": @0x3c, @"aptxHDRates": @0x30, @"aptxHDChannels": @0x02 }));
+    XCTAssertEqualObjects(_recorder.states, (@[ @(HBSessionConnecting), @(HBSessionConfigured), @(HBSessionStreaming) ]));
+}
+
+- (void)testLDACSessionStillNegotiatesLDACAndReportsItsCodec {
+    [self driveToStreaming];
+    XCTAssertEqualObjects(_session.negotiatedCodec, [HBCodecConfig ldacWithSampleRateBit:0x10 channelModeBit:0x01]);
+    XCTAssertEqualObjects(_session.discoveredCapabilities, (@{ @"ldacRates": @0x3c, @"aptxHDRates": @0, @"aptxHDChannels": @0 }));
+}
+
+- (void)testAptXHDRequestedButNotOfferedFails {
+    [_session startWithCodec:HBCodecConfig.aptxHD sampleRateBit:0x10];
+    [self replyDiscoverAndCaps:YES];                    // SBC, AAC, LDAC on seid 1-3; then SBC on seid 4-6
+    for (NSString *label in @[ @"5", @"6", @"7" ])
+        [_fake reply:HEX([label stringByAppendingString:@"2 02 01 00 07 06 00 00 ff ff 02 35"])];
+    XCTAssertEqual(_session.state, HBSessionFailed);
+    XCTAssertEqual(_recorder.lastError.code, HBErrorNoHiResCodec);
+    XCTAssertTrue([_recorder.lastError.localizedDescription containsString:@"aptX HD"]);
+    XCTAssertEqual(_session.discoveredAptXHDRates, 0);
+}
+
+- (void)testAptXHDReconfigureCarriesTheAptXHDCodec {
+    [self driveAptXHDToStreaming];
+    [_session reconfigureWithSampleRateBit:0x04];       // 96 kHz: aptX HD cannot, ignored
+    XCTAssertFalse(_session.reconfiguring);
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"80 07 10"));
+    [_session reconfigureWithSampleRateBit:0x20];
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"90 09 10"));
+    [_fake reply:HEX(@"92 09")];
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"a0 05 10 07 0d 00 ff d7 00 00 00 24 00 22 00 00 00 00"));
+    [_fake reply:HEX(@"a2 05")];
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"b0 07 10"));
+    [_fake reply:HEX(@"b2 07")];
+    XCTAssertEqual(_session.state, HBSessionStreaming);
+    XCTAssertEqual(_session.negotiatedSampleRateBit, 0x20);
+    XCTAssertTrue(_session.negotiatedCodec.isAptXHD);
+}
+
 - (void)testReconfigureToTheSameRateDoesNothing {
     [self driveToStreaming];
     NSUInteger sent = _fake.sent.count;

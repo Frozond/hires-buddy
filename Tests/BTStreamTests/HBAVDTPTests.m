@@ -64,6 +64,78 @@ static NSData *HEX(NSString *s) {
                           HEX(@"0c 04 01 00 07 0a 00 ff 2d 01 00 00 aa 00 04 01"));
 }
 
+// aptX HD media codec capability as bluez/PipeWire/Android lay it out: LOSC 13 = [audio, 0xff, vendor 0x000000D7
+// LE32, codec 0x0024 LE16, rates<<4 | channel modes, 4 reserved]. (The task brief's "07 0a …" carried LDAC's LOSC
+// with aptX HD's 13 value bytes; 0x0d is the length that matches them.) 0x32: 44.1 + 48 kHz, stereo.
+- (void)testParseAptXHDCapabilities {
+    HBAVDTPEndpoint *ep = [HBAVDTPEndpoint new];
+    [HBAVDTP parseCapabilities:HEX(@"52 02 01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00") into:ep];
+    XCTAssertTrue(ep.supportsAptXHD);
+    XCTAssertFalse(ep.supportsLDAC);
+    XCTAssertEqual(ep.aptxHDSampleRates, 0x30);
+    XCTAssertEqual(ep.aptxHDChannelModes, 0x02);
+    XCTAssertEqualObjects(ep.codecName, @"aptX HD");
+}
+
+- (void)testParseAptXHDCapabilitiesWithoutReservedBytes {
+    HBAVDTPEndpoint *ep = [HBAVDTPEndpoint new];
+    [HBAVDTP parseCapabilities:HEX(@"52 02 01 00 07 09 00 ff d7 00 00 00 24 00 12") into:ep];
+    XCTAssertTrue(ep.supportsAptXHD);
+    XCTAssertEqual(ep.aptxHDSampleRates, 0x10);
+    XCTAssertEqual(ep.aptxHDChannelModes, 0x02);
+}
+
+- (void)testPlainAptXAndOtherCodecsAreNamedButNotAptXHD {
+    HBAVDTPEndpoint *aptx = [HBAVDTPEndpoint new];   // aptX classic: vendor 0x4f codec 0x0001
+    [HBAVDTP parseCapabilities:HEX(@"22 02 01 00 07 09 00 ff 4f 00 00 00 01 00 32") into:aptx];
+    XCTAssertFalse(aptx.supportsAptXHD);
+    XCTAssertEqualObjects(aptx.codecName, @"vendor 0x0000004f/0x0001");
+    HBAVDTPEndpoint *aac = [HBAVDTPEndpoint new];
+    [HBAVDTP parseCapabilities:HEX(@"32 02 01 00 07 08 00 02 c0 01 8c 84 e2 00 04 02 02 00") into:aac];
+    XCTAssertEqualObjects(aac.codecName, @"AAC");
+    HBAVDTPEndpoint *ldac = [HBAVDTPEndpoint new];
+    [HBAVDTP parseCapabilities:HEX(@"42 02 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00") into:ldac];
+    XCTAssertEqualObjects(ldac.codecName, @"LDAC");
+    XCTAssertEqualObjects([HBAVDTPEndpoint new].codecName, @"none");
+}
+
+- (void)testSetConfigurationForAptXHD {
+    HBCodecConfig *c = [HBCodecConfig aptxHDWithSampleRateBit:0x10 channelModeBit:0x02];
+    XCTAssertTrue(c.isAptXHD);
+    XCTAssertEqual(c.codecType, 0xff);
+    XCTAssertEqual(c.vendorID, 0x000000d7u);
+    XCTAssertEqual(c.codecID, 0x0024);
+    XCTAssertEqualObjects(c.caps, HEX(@"12 00 00 00 00"));
+    XCTAssertEqual(c.sampleRateBit, 0x10);
+    XCTAssertEqual(c.channelModeBit, 0x02);
+    XCTAssertEqualObjects([HBAVDTP setConfigurationPayloadForSEID:5 intSEID:1 codec:c],
+                          HEX(@"14 04 01 00 07 0d 00 ff d7 00 00 00 24 00 12 00 00 00 00"));
+    XCTAssertEqualObjects([HBAVDTP reconfigurePayloadForSEID:5 codec:[c configWithSampleRateBit:0x20]],
+                          HEX(@"14 07 0d 00 ff d7 00 00 00 24 00 22 00 00 00 00"));
+}
+
+- (void)testCodecConfigLDACMatchesTheLDACBuilders {
+    HBCodecConfig *c = [HBCodecConfig.ldac configWithSampleRateBit:0x04];
+    XCTAssertTrue(c.isLDAC);
+    XCTAssertEqualObjects(c.caps, HEX(@"04 01"));
+    XCTAssertEqualObjects([HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 codec:c],
+                          [HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 ldacSampleRateBit:0x04 channelModeBit:0x01]);
+    XCTAssertEqualObjects([HBAVDTP reconfigurePayloadForSEID:3 codec:c],
+                          [HBAVDTP reconfigurePayloadForSEID:3 ldacSampleRateBit:0x04 channelModeBit:0x01]);
+}
+
+- (void)testCodecConfigFitsOnlyItsCodecRateAndMode {
+    HBAVDTPEndpoint *ep = [HBAVDTPEndpoint new];
+    [HBAVDTP parseCapabilities:HEX(@"52 02 01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00") into:ep];
+    XCTAssertTrue([[HBCodecConfig.aptxHD configWithSampleRateBit:0x10] fitsEndpoint:ep]);
+    XCTAssertFalse([HBCodecConfig.aptxHD fitsEndpoint:ep]);                               // no rate chosen
+    XCTAssertFalse([[HBCodecConfig.aptxHD configWithSampleRateBit:0x04] fitsEndpoint:ep]);  // 96 kHz
+    XCTAssertFalse([[HBCodecConfig aptxHDWithSampleRateBit:0x10 channelModeBit:0x01] fitsEndpoint:ep]);   // mono
+    XCTAssertFalse([[HBCodecConfig.ldac configWithSampleRateBit:0x10] fitsEndpoint:ep]);
+    XCTAssertEqual(HBCodecConfig.aptxHD.supportedSampleRateBits, 0x30);
+    XCTAssertEqual(HBCodecConfig.ldac.supportedSampleRateBits, 0x3c);
+}
+
 - (void)testCommandAndAcceptFraming {
     XCTAssertEqualObjects([HBAVDTP command:HBAVDTPDiscover label:1 payload:nil], HEX(@"10 01"));
     XCTAssertEqualObjects([HBAVDTP command:HBAVDTPOpen label:2 payload:HEX(@"0c")], HEX(@"20 06 0c"));

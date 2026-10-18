@@ -19,12 +19,24 @@ public enum LDACSampleRate: Int, Sendable {
     }
 }
 
-public struct LDACPacket: Sendable {
-    /// Number of LDAC frames in `bytes`.
+/// One encoded media packet's payload (LDAC, aptX HD). Lives here so every encoder module can return it.
+public struct EncodedPacket: Sendable, Equatable {
+    /// Codec frames in `bytes`: LDAC frames, or aptX HD codewords (4 samples per channel each).
     public let frames: Int
-    /// Payload after the RTP header, without the 1-byte LDAC media payload header.
+    /// Payload after the RTP header, without any media payload header.
     public let bytes: [UInt8]
+    /// Whether the RTP payload starts with a 1-byte media payload header carrying `frames` (LDAC); aptX HD has none.
+    public let hasMediaHeader: Bool
+
+    public init(frames: Int, bytes: [UInt8], hasMediaHeader: Bool = true) {
+        self.frames = frames
+        self.bytes = bytes
+        self.hasMediaHeader = hasMediaHeader
+    }
 }
+
+/// An LDAC packet: `frames` LDAC frames, sent after a 1-byte media payload header.
+public typealias LDACPacket = EncodedPacket
 
 public enum LDACEncoderError: Error, Equatable {
     case handleAllocationFailed
@@ -113,7 +125,7 @@ public final class LDACEncoder {
             throw LDACEncoderError.encodeFailed(code: Int(ldacBT_get_error_code(handle)))
         }
         guard wrote > 0 else { return nil }
-        return LDACPacket(frames: Int(frames), bytes: Array(out[0..<Int(wrote)]))
+        return LDACPacket(frames: Int(frames), bytes: Array(out[0..<Int(wrote)]), hasMediaHeader: true)
     }
 
     /// Nominal bitrate in kbit/s.

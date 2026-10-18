@@ -1,0 +1,4 @@
+module CAptX {
+    header "aptx_shim.h"
+    export *
+}

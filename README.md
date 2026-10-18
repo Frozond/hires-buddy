@@ -119,12 +119,16 @@ Tested only on WH-1000XM4. Other LDAC headphones should negotiate the same way �
 - `scripts/bundle.sh` — assembles `build/HiResBuddy.app`.
 - `player/`, `spike/` — the original prototype and probes.
 - `third_party/libldac/` — Sony's LDAC encoder from AOSP, Apache 2.0, vendored unchanged.
+- `third_party/ffmpeg-aptx/` — FFmpeg's aptX / aptX HD encoder (`aptx.c`, `aptx.h`, `aptxenc.c`), LGPL-2.1+,
+  vendored unchanged; `Sources/CAptX/` builds it against a small libavcodec stand-in, `Sources/AptXEncoder/`
+  wraps it in Swift.
 - `docs/superpowers/specs/` — design.
 
 ## License
 
 GPL-3.0 (see `LICENSE`). The virtual audio device is a fork of
 [BlackHole](https://github.com/ExistentialAudio/BlackHole) (GPL-3.0); `third_party/libldac` is
-Apache-2.0 and keeps its own `LICENSE`/`NOTICE`.
+Apache-2.0 and keeps its own `LICENSE`/`NOTICE`; `third_party/ffmpeg-aptx` is LGPL-2.1-or-later
+(`LICENSE.LGPL`).
 
 This project uses private CoreBluetooth API and may break with any macOS update.

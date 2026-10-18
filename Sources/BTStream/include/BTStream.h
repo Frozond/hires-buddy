@@ -24,6 +24,55 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
 @property BOOL supportsLDAC;
 @property uint8_t ldacSampleRates;
 @property uint8_t ldacChannelModes;
+/// aptX HD (vendor 0x000000D7, codec 0x0024): rate bits 0x20 44.1 / 0x10 48 kHz, channel modes 0x02 stereo / 0x01 mono.
+@property BOOL supportsAptXHD;
+@property uint8_t aptxHDSampleRates;
+@property uint8_t aptxHDChannelModes;
+/// The media codec capability as found (for logs): A2DP codec type (0 SBC, 2 AAC, 0xff vendor), and for vendor
+/// codecs the vendor and codec IDs. codecType is 0xfe when the endpoint listed no media codec.
+@property uint8_t codecType;
+@property uint32_t vendorID;
+@property uint16_t vendorCodecID;
+/// "SBC", "AAC", "LDAC", "aptX HD", "vendor 0x…/0x…", "none".
+@property(readonly, copy) NSString *codecName;
+@end
+
+/// One A2DP vendor codec (media codec category, codec type 0xff) as SET_CONFIGURATION/RECONFIGURE carry it:
+/// vendor ID (LE32), codec ID (LE16), then the codec-specific bytes (`caps`).
+/// LDAC (Sony 0x0000012D / 0x00AA): caps [sampleRate, channelMode] — rates 0x20 44.1, 0x10 48, 0x08 88.2,
+/// 0x04 96 kHz; stereo 0x01.
+/// aptX HD (Qualcomm 0x000000D7 / 0x0024): caps [sampleRate<<4 | channelMode, 4 reserved zero bytes] — rates
+/// 0x20 44.1, 0x10 48 kHz (high nibble), stereo 0x02 (low nibble). Checked against bluez a2dp-codecs.h
+/// (APTX_HD_VENDOR_ID/APTX_HD_CODEC_ID, a2dp_aptx_t: channel_mode:4 low, frequency:4 high, 44.1 = 0x2, 48 = 0x1),
+/// PipeWire's a2dp_aptx_hd_t (a2dp_aptx_t + uint32 rfa) and Android's A2DP_APTX_HD_CODEC_LEN 13 (LOSC 0x0d).
+@interface HBCodecConfig : NSObject <NSCopying>
+/// Stereo, no sample rate chosen yet (sampleRateBit 0): the session fills in the rate.
+@property(class, readonly) HBCodecConfig *ldac;
+@property(class, readonly) HBCodecConfig *aptxHD;
++ (instancetype)ldacWithSampleRateBit:(uint8_t)sfBit channelModeBit:(uint8_t)cmBit;
++ (instancetype)aptxHDWithSampleRateBit:(uint8_t)sfBit channelModeBit:(uint8_t)cmBit;
+- (instancetype)initWithVendorID:(uint32_t)vendorID codecID:(uint16_t)codecID caps:(NSData *)caps NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+/// Always 0xff (vendor-specific).
+@property(readonly) uint8_t codecType;
+@property(readonly) uint32_t vendorID;
+@property(readonly) uint16_t codecID;
+@property(readonly, copy) NSData *caps;
+@property(readonly) BOOL isLDAC;
+@property(readonly) BOOL isAptXHD;
+/// Decoded from `caps` for LDAC / aptX HD; 0 for other codecs.
+@property(readonly) uint8_t sampleRateBit;
+@property(readonly) uint8_t channelModeBit;
+/// "LDAC", "aptX HD", or "vendor 0x…/0x…".
+@property(readonly, copy) NSString *name;
+/// Sample-rate bits the codec can run at here: LDAC 0x3c (44.1–96 kHz), aptX HD 0x30 (44.1/48 kHz); 0 otherwise.
+@property(readonly) uint8_t supportedSampleRateBits;
+/// The same codec and channel mode at another sample-rate bit (unchanged copy for an unknown codec).
+- (HBCodecConfig *)configWithSampleRateBit:(uint8_t)sfBit;
+/// Whether `ep` offers this codec at this config's sample-rate bit and channel mode. NO for an unknown codec.
+- (BOOL)fitsEndpoint:(HBAVDTPEndpoint *)ep;
+/// The media codec capability value: [audio 0x00, 0xff, vendor LE32, codec LE16, caps…].
+@property(readonly, copy) NSData *mediaCodecValue;
 @end
 
 /// Byte-level AVDTP single-packet framing; no Bluetooth dependency.
@@ -36,11 +85,16 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
 + (BOOL)parseHeader:(NSData *)msg label:(nullable uint8_t *)label messageType:(nullable uint8_t *)type signal:(nullable HBAVDTPSignal *)sig;
 /// All endpoints listed in a DISCOVER response (in use or not, any role).
 + (NSArray<HBAVDTPEndpoint *> *)parseDiscover:(NSData *)rsp;
-/// Looks for media codec category 7 with vendor 0x0000012D (Sony) codec 0x00AA (LDAC).
+/// Reads the media codec capability (category 7): codec type, vendor/codec IDs, and the LDAC (vendor 0x0000012D,
+/// codec 0x00AA) or aptX HD (vendor 0x000000D7, codec 0x0024) rates and channel modes.
 + (void)parseCapabilities:(NSData *)rsp into:(HBAVDTPEndpoint *)ep;
-/// SET_CONFIGURATION payload: media transport + LDAC codec with one sample-rate bit and one channel-mode bit.
+/// SET_CONFIGURATION payload: [acp<<2, int<<2], media transport, media codec with `codec`'s value — e.g. aptX HD
+/// 48 kHz stereo: `04 04 01 00 07 0d 00 ff d7 00 00 00 24 00 12 00 00 00 00`.
++ (NSData *)setConfigurationPayloadForSEID:(uint8_t)acp intSEID:(uint8_t)intSeid codec:(HBCodecConfig *)codec;
+/// RECONFIGURE payload: [acp<<2] + the media codec capability only (no media transport, no INT SEID).
++ (NSData *)reconfigurePayloadForSEID:(uint8_t)acp codec:(HBCodecConfig *)codec;
+/// LDAC forms of the two above.
 + (NSData *)setConfigurationPayloadForSEID:(uint8_t)acp intSEID:(uint8_t)intSeid ldacSampleRateBit:(uint8_t)sfBit channelModeBit:(uint8_t)cmBit;
-/// RECONFIGURE payload: [acp<<2] + the LDAC media codec capability (no media transport, no INT SEID).
 + (NSData *)reconfigurePayloadForSEID:(uint8_t)acp ldacSampleRateBit:(uint8_t)sfBit channelModeBit:(uint8_t)cmBit;
 @end
 
@@ -97,7 +151,7 @@ extern NSErrorDomain const HBErrorDomain;
 /// Named HBSessionError (not HBError) so it does not clash with a Swift-side HBError in HiResBuddyCore.
 typedef NS_ERROR_ENUM(HBErrorDomain, HBSessionError) {
     HBErrorSinkRejected = 1,        // sink answered a setup command with a reject
-    HBErrorNoHiResCodec = 2,        // no free sink endpoint offers a Hi-Res codec (LDAC) at the requested rate in stereo
+    HBErrorNoHiResCodec = 2,        // no free sink endpoint offers the requested codec (LDAC / aptX HD) at the requested rate in stereo
     HBErrorNoLDAC = HBErrorNoHiResCodec, // stage-1 name, kept as an alias
     HBErrorSinkDisconnected = 3,    // signaling channel closed or unwritable, or the sink sent CLOSE/ABORT
     HBErrorChannelOpenFailed = 4,   // signaling channel could not be opened (after retries)
@@ -123,7 +177,7 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 - (void)session:(HBAVDTPSession *)s didChangeState:(HBSessionState)state error:(nullable NSError *)err;
 @end
 
-/// AVDTP source session for one LDAC stream (a state machine over the prototype's player/ldacplay.m flow).
+/// AVDTP source session for one LDAC or aptX HD stream (a state machine over the prototype's player/ldacplay.m flow).
 /// Not thread-safe: call it and receive callbacks on the main queue.
 @interface HBAVDTPSession : NSObject
 - (instancetype)initWithDevice:(IOBluetoothDevice *)dev helper:(HBTransportHelperClient *)helper;
@@ -146,12 +200,19 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// Bumped each time a transport is handed over (setup, a reconfigure's reopen): a new socket even when the fd
 /// number is reused.
 @property(readonly) NSUInteger transportGeneration;
-/// The LDAC sample-rate bit accepted by the sink; 0 before SET_CONFIGURATION is accepted.
+/// The sample-rate bit accepted by the sink; 0 before SET_CONFIGURATION is accepted.
 @property(readonly) uint8_t negotiatedSampleRateBit;
+/// The codec configuration accepted by the sink (SET_CONFIGURATION, then each RECONFIGURE); nil before.
+@property(readonly, nullable) HBCodecConfig *negotiatedCodec;
 /// The LDAC sample-rate masks (0x20 44.1, 0x10 48, 0x08 88.2, 0x04 96 kHz) of the sink endpoints that answered
 /// GET_CAPABILITIES with LDAC this negotiation, OR-ed; 0 when none had LDAC (or before any answered). Lets the
 /// app learn a device's LDAC support from a real session instead of probing it.
 @property(readonly) uint8_t discoveredLDACRates;
+/// Same for aptX HD: sample-rate masks (0x20 44.1, 0x10 48 kHz) and channel modes (0x02 stereo, 0x01 mono), OR-ed.
+@property(readonly) uint8_t discoveredAptXHDRates;
+@property(readonly) uint8_t discoveredAptXHDChannelModes;
+/// The three above as a CodecCapabilities-shaped dictionary: @{ldacRates, aptxHDRates, aptxHDChannels} (NSNumbers).
+@property(readonly, copy) NSDictionary<NSString *, NSNumber *> *discoveredCapabilities;
 /// Free (not in-use) sink endpoints the last DISCOVER returned; 0 before DISCOVER. With HBErrorNoHiResCodec: 0 means
 /// every endpoint was in use (says nothing about LDAC); > 0 with discoveredLDACRates == 0 means none has LDAC.
 @property(readonly) NSUInteger discoveredSinkCount;
@@ -170,7 +231,7 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// refuses); nil for the test init. The reconnect is
 /// asynchronous: the process must stay alive until it completes.
 @property(copy, nullable) void (^restoreHook)(void);
-/// Checked first by startWithSampleRateBit:, before any takeover; NO -> Failed HBErrorPrivateAPIUnavailable.
+/// Checked first by startWithCodec:sampleRateBit:, before any takeover; NO -> Failed HBErrorPrivateAPIUnavailable.
 /// Default (device init): +[HBL2CAPChannel privateAPIAvailableForDevice:]; nil (test inits): skipped.
 @property(copy, nullable) BOOL (^privateAPIPreflight)(void);
 /// Whether the baseband link to the headphones is up. Default (device init): the device's isConnected; nil (test
@@ -196,14 +257,18 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// signaling-open attempts (up to maxOpenAttempts, openRetryInterval apart): when the baseband link is down,
 /// openConnection and wait for it (connectionComplete or isConnected, at most 10 s); then open PSM 0x19 with a
 /// signalingOpenTimeout deadline (a channel arriving after its deadline is closed). Then DISCOVER,
-/// GET_CAPABILITIES until a sink offers LDAC at sfBit in stereo, SET_CONFIGURATION, OPEN, transport, START.
+/// GET_CAPABILITIES until a sink offers `codec` at sfBit in its channel mode (each endpoint's codec is logged),
+/// SET_CONFIGURATION with `codec` at sfBit, OPEN, transport, START.
 /// A reject of the last three restarts the negotiation (see negotiationRetryInterval). Only from Idle.
+- (void)startWithCodec:(HBCodecConfig *)codec sampleRateBit:(uint8_t)sfBit;
+/// LDAC stereo: startWithCodec:HBCodecConfig.ldac sampleRateBit:sfBit.
 - (void)startWithSampleRateBit:(uint8_t)sfBit;
 /// Streaming -> Suspended (SUSPEND) and back (START).
 - (void)suspend;
 - (void)resume;
-/// Switches the running stream to another LDAC sample-rate bit; the delegate sees Suspended, then Streaming again
-/// with negotiatedSampleRateBit updated. Only from Streaming: SUSPEND, RECONFIGURE (signal 5), START — the
+/// Switches the running stream (same codec) to another sample-rate bit; the delegate sees Suspended, then Streaming
+/// again with negotiatedSampleRateBit/negotiatedCodec updated. A rate the codec cannot run at (aptX HD: 88.2/96 kHz)
+/// is ignored (logged). Only from Streaming: SUSPEND, RECONFIGURE (signal 5), START — the
 /// transport stays. If the sink refuses SUSPEND or RECONFIGURE: CLOSE, then DISCOVER (repeated up to 3 times,
 /// 500 ms apart, while the sink still lists the endpoint in use or no free sink), GET_CAPABILITIES,
 /// SET_CONFIGURATION at the new rate, OPEN, a new transport from the helper, START — no takeover, the link stays

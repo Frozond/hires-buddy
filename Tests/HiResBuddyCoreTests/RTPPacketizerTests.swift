@@ -1,4 +1,4 @@
-@testable import LDACEncoder  // LDACPacket's memberwise init is internal
+import LDACEncoder
 import XCTest
 @testable import HiResBuddyCore
 

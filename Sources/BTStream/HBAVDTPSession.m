@@ -20,7 +20,6 @@ static os_log_t HBLog(void) {
 
 static const uint16_t kAVDTPPSM = 0x19;
 static const uint8_t kIntSEID = 1;
-static const uint8_t kLDACChannelModeStereo = 0x01;
 static const uint8_t kMsgCommand = 0, kMsgAccept = 2;
 static const int64_t kTakeoverDelay = 1000 * NSEC_PER_MSEC;   // first signaling attempt after dropping the link
 static const NSTimeInterval kConnectPollInterval = 0.2;        // while paging: how often isConnected is checked
@@ -67,8 +66,9 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     HBL2CAPChannel *_sig;
     uint8_t _label;
     uint8_t _sfBit;
+    HBCodecConfig *_codec;                      // the codec asked for, at _sfBit
     NSMutableArray<HBAVDTPEndpoint *> *_sinks;  // free sink endpoints still to query
-    uint8_t _acp;                               // the sink's LDAC seid
+    uint8_t _acp;                               // the sink's seid for our codec
     HBAVDTPSignal _pending;                     // command we wait a response for; 0 = none
     uint8_t _pendingLabel;
     NSUInteger _txToken;                        // bumped per response/timeout: stale transaction deadlines bail out
@@ -290,8 +290,14 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 #pragma mark - Start
 
 - (void)startWithSampleRateBit:(uint8_t)sfBit {
+    [self startWithCodec:HBCodecConfig.ldac sampleRateBit:sfBit];
+}
+
+- (void)startWithCodec:(HBCodecConfig *)codec sampleRateBit:(uint8_t)sfBit {
     if (_state != HBSessionIdle) { SLOG(@"start ignored in state %ld", (long)_state); return; }
     _sfBit = sfBit;
+    _codec = [codec configWithSampleRateBit:sfBit];
+    SLOG(@"start: %@", _codec);
     NSUInteger epoch = _epoch;
     [self setState:HBSessionConnecting error:nil];
     if (_epoch != epoch) return;                                // the delegate stopped us
@@ -412,7 +418,8 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 
 - (void)queryNextCapabilities {
     if (_sinks.count == 0) {
-        [self failWithCode:HBErrorNoHiResCodec message:@"no sink endpoint supports LDAC at this rate in stereo"];
+        [self failWithCode:HBErrorNoHiResCodec
+                   message:[NSString stringWithFormat:@"no sink endpoint supports %@ at this rate in stereo", _codec.name]];
         return;
     }
     _acp = _sinks.firstObject.seid;
@@ -487,7 +494,8 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     if (_transportFD >= 0) close(_transportFD);
     _transportFD = -1;
     _negotiatedSampleRateBit = 0;
-    _discoveredLDACRates = 0;
+    _negotiatedCodec = nil;
+    [self resetDiscoveredCodecs];
     _discoveredSinkCount = 0;
     _openAttempts = 0;
     NSUInteger epoch = _epoch;
@@ -516,8 +524,17 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     }
 }
 
-- (BOOL)endpointFits:(HBAVDTPEndpoint *)ep {
-    return ep.supportsLDAC && (ep.ldacSampleRates & _sfBit) && (ep.ldacChannelModes & kLDACChannelModeStereo);
+- (BOOL)endpointFits:(HBAVDTPEndpoint *)ep { return [_codec fitsEndpoint:ep]; }
+
+- (void)resetDiscoveredCodecs {
+    _discoveredLDACRates = 0;
+    _discoveredAptXHDRates = 0;
+    _discoveredAptXHDChannelModes = 0;
+}
+
+- (NSDictionary<NSString *, NSNumber *> *)discoveredCapabilities {
+    return @{ @"ldacRates": @(_discoveredLDACRates), @"aptxHDRates": @(_discoveredAptXHDRates),
+              @"aptxHDChannels": @(_discoveredAptXHDChannelModes) };
 }
 
 - (void)handleAccept:(HBAVDTPSignal)sig message:(NSData *)msg {
@@ -538,24 +555,31 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
             break;
         }
         _discoveredSinkCount = _sinks.count;
-        _discoveredLDACRates = 0;
+        [self resetDiscoveredCodecs];
         [self queryNextCapabilities];
         break;
     }
     case HBAVDTPGetCapabilities: {
         HBAVDTPEndpoint *ep = [HBAVDTPEndpoint new];
         [HBAVDTP parseCapabilities:msg into:ep];
-        if (ep.supportsLDAC)
-            SLOG(@"LDAC endpoint seid=%d rates=0x%02x modes=0x%02x", _acp, ep.ldacSampleRates, ep.ldacChannelModes);
-        if (ep.supportsLDAC) _discoveredLDACRates |= ep.ldacSampleRates;
+        if (ep.supportsLDAC) {
+            SLOG(@"endpoint seid=%d: LDAC rates=0x%02x modes=0x%02x", _acp, ep.ldacSampleRates, ep.ldacChannelModes);
+            _discoveredLDACRates |= ep.ldacSampleRates;
+        } else if (ep.supportsAptXHD) {
+            SLOG(@"endpoint seid=%d: aptX HD rates=0x%02x modes=0x%02x", _acp, ep.aptxHDSampleRates, ep.aptxHDChannelModes);
+            _discoveredAptXHDRates |= ep.aptxHDSampleRates;
+            _discoveredAptXHDChannelModes |= ep.aptxHDChannelModes;
+        } else {
+            SLOG(@"endpoint seid=%d: %@", _acp, ep.codecName);
+        }
         if (![self endpointFits:ep]) { [self queryNextCapabilities]; break; }
         [self sendOrFail:HBAVDTPSetConfiguration
-                 payload:[HBAVDTP setConfigurationPayloadForSEID:_acp intSEID:kIntSEID ldacSampleRateBit:_sfBit
-                                                  channelModeBit:kLDACChannelModeStereo]];
+                 payload:[HBAVDTP setConfigurationPayloadForSEID:_acp intSEID:kIntSEID codec:_codec]];
         break;
     }
     case HBAVDTPSetConfiguration: {
         _negotiatedSampleRateBit = _sfBit;
+        _negotiatedCodec = _codec;
         if (_reopening) { [self sendOrFail:HBAVDTPOpen payload:self.acpPayload]; break; }   // stays Suspended
         NSUInteger epoch = _epoch;
         [self setState:HBSessionConfigured error:nil];
@@ -567,7 +591,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
         [self requestTransport];
         break;
     case HBAVDTPStart:
-        if (_reconfiguring) SLOG(@"reconfigured: streaming at rate bit 0x%02x", _negotiatedSampleRateBit);
+        if (_reconfiguring) SLOG(@"reconfigured: streaming %@", _negotiatedCodec);
         _reconfiguring = NO;
         _reopening = NO;
         [self setState:HBSessionStreaming error:nil];
@@ -580,6 +604,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     }
     case HBAVDTPReconfigure:
         _negotiatedSampleRateBit = _sfBit;
+        _negotiatedCodec = _codec;
         [self sendOrFail:HBAVDTPStart payload:self.acpPayload];
         break;
     case HBAVDTPClose:                            // reconfigure fallback: the stream is gone, set it up again
@@ -622,17 +647,22 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
         return;
     }
     if (sfBit == _negotiatedSampleRateBit) return;
+    if (!(sfBit & _codec.supportedSampleRateBits) || (sfBit & (sfBit - 1))) {
+        SLOG(@"reconfigure to 0x%02x ignored: %@ cannot run at that rate", sfBit, _codec.name);
+        return;
+    }
     SLOG(@"reconfiguring: rate bit 0x%02x -> 0x%02x", _negotiatedSampleRateBit, sfBit);
     _reconfiguring = YES;
     _reopening = NO;
     _rediscovers = 0;
     _sfBit = sfBit;
+    _codec = [_codec configWithSampleRateBit:sfBit];
     [self sendOrFail:HBAVDTPSuspend payload:self.acpPayload];
 }
 
 - (void)sendReconfigure {
     [self sendOrFail:HBAVDTPReconfigure
-             payload:[HBAVDTP reconfigurePayloadForSEID:_acp ldacSampleRateBit:_sfBit channelModeBit:kLDACChannelModeStereo]];
+             payload:[HBAVDTP reconfigurePayloadForSEID:_acp codec:_codec]];
 }
 
 /// A reject while reconfiguring: SUSPEND or RECONFIGURE -> the CLOSE + renegotiation fallback; anything later fails.
