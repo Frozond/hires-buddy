@@ -1,0 +1,11 @@
+Timestamp               Ty Process[PID:TID]
+2026-10-18 17:00:00.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] enable: WH-1000XM4 38:18:4c:aa:bb:cc, ldac, quality auto
+2026-10-18 17:00:01.000 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] signaling attempt 1/10: opening PSM 0x19
+2026-10-18 17:00:02.000 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] LDAC endpoint seid=3 rates=0x3c modes=0x07
+2026-10-18 17:00:20.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] disable
+2026-10-18 17:00:20.500 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] reconnect for system audio: status 0x0
+2026-10-18 17:01:00.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] enable: WH-1000XM4 38:18:4c:aa:bb:cc, ldac, quality hq
+2026-10-18 17:01:01.000 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] signaling attempt 1/10: opening PSM 0x19
+2026-10-18 17:01:02.000 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] LDAC endpoint seid=3 rates=0x3c modes=0x07
+2026-10-18 17:01:14.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] AVDTP_Connect(38:18:4c:aa:bb:cc)
+2026-10-18 17:01:30.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] disable

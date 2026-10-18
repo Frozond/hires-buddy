@@ -112,27 +112,31 @@ def infer_addr(events):
     return cnt.most_common(1)[0][0] if cnt else None
 
 
-def analyse(events, addr=None):
-    events = sorted(events, key=lambda e: e.t)
-    inferred = False
-    if addr is None:
-        addr = infer_addr(events)
-        inferred = addr is not None
-    else:
-        addr = norm_addr(addr)
-    for e in events:
-        e.ours = e.addr is None or addr is None or e.addr == addr
-    t0 = events[0].t if events else None
+ENDS = ("app-disable", "app-sysaudio")
 
-    ENDS = ("app-disable", "app-sysaudio")
 
-    def first(k): return next((e for e in events if e.kind == k), None)
+def split_streams(events):
+    """Index ranges (start, stop) of stream segments: from an enable (or a takeover outside a
+    stream) up to and including the next disable / reconnect-for-system-audio, or up to the next enable."""
+    segs, cur = [], None
+    for i, e in enumerate(events):
+        if e.kind == "app-enable" or (e.kind == "app-takeover" and cur is None):
+            if cur is not None:
+                segs.append((cur, i))
+            cur = i
+        elif e.kind in ENDS and cur is not None:
+            segs.append((cur, i + 1))
+            cur = None
+    if cur is not None:
+        segs.append((cur, len(events)))
+    return segs
 
-    # bound the search to this stream's own negotiation: from its enable/takeover
-    # up to the first end marker after that
-    begin = next((i for i, e in enumerate(events) if e.kind in ("app-enable", "app-takeover")), 0)
-    stop = next((i for i in range(begin, len(events)) if events[i].kind in ENDS), len(events))
-    nego = [e for e in events[begin:stop] if e.kind in ("app-attempt", "app-endpoint")]
+
+def analyse_segment(seg, label_all):
+    """Window and counters for one stream segment (a slice of events)."""
+    def first(k): return next((e for e in seg if e.kind == k), None)
+
+    nego = [e for e in seg if e.kind in ("app-attempt", "app-endpoint")]
     anchor = None
     if first("app-streaming"):
         anchor, label = first("app-streaming"), "stream start"
@@ -144,26 +148,47 @@ def analyse(events, addr=None):
         anchor, label = first("app-enable"), "stream start (assumed from enable)"
     if anchor:
         s = anchor.t
-        ai = events.index(anchor)
-        end = next((e for e in events[ai + 1:] if e.kind in ENDS), None)
-        stream_end = end.t if end else events[-1].t
-        window_label = label
+        end = next((e for e in seg[seg.index(anchor) + 1:] if e.kind in ENDS), None)
+        stream_end = end.t if end else seg[-1].t
+        label_text = label
     else:
-        s, stream_end = events[0].t, events[-1].t
-        window_label = "no app anchor: counting over the whole log"
-    in_stream = lambda e: s <= e.t <= stream_end
-    retries = [e for e in events if e.kind == "avdtp-connect" and e.ours and in_stream(e)]
-    other = [e for e in events if e.kind in ("a2dp-delay", "sco-hfp") and e.addr and not e.ours and in_stream(e)]
+        s, stream_end = seg[0].t, seg[-1].t
+        label_text = label_all
+    win = [e for e in seg if s <= e.t <= stream_end]
+    retries = [e for e in win if e.kind == "avdtp-connect" and e.ours]
     return {
-        "events": events, "t0": t0, "addr": addr, "addr_inferred": inferred,
-        "stream_start": s, "stream_end": stream_end, "window_label": window_label,
-        "anchored": anchor is not None,
-        "retries": retries,
+        "stream_start": s, "stream_end": stream_end, "window_label": label_text,
+        "anchored": anchor is not None, "retries": retries,
         "first_retry_s": (retries[0].t - s).total_seconds() if retries else None,
-        "downs": sum(1 for e in events if e.kind == "auto-down"),
-        "ups": sum(1 for e in events if e.kind == "auto-up"),
-        "other_device": other,
+        "downs": sum(1 for e in win if e.kind == "auto-down"),
+        "ups": sum(1 for e in win if e.kind == "auto-up"),
+        "other_device": [e for e in win if e.kind in ("a2dp-delay", "sco-hfp") and e.addr and not e.ours],
     }
+
+
+def analyse(events, addr=None, stream=None):
+    """stream: 1-based index of the stream for the summary (default: the last one)."""
+    events = sorted(events, key=lambda e: e.t)
+    inferred = False
+    if addr is None:
+        addr = infer_addr(events)
+        inferred = addr is not None
+    else:
+        addr = norm_addr(addr)
+    for e in events:
+        e.ours = e.addr is None or addr is None or e.addr == addr
+    segs = split_streams(events)
+    if segs:
+        streams = [analyse_segment(events[a:b], "") for a, b in segs]
+    else:
+        streams = [analyse_segment(events, "no app anchor: counting over the whole log")]
+    idx = len(streams) if stream is None else stream
+    if not 1 <= idx <= len(streams):
+        raise ValueError("--stream %d: the log has %d stream(s)" % (idx, len(streams)))
+    res = dict(streams[idx - 1])
+    res.update({"events": events, "t0": events[0].t, "addr": addr, "addr_inferred": inferred,
+                "streams": streams, "stream_index": idx})
+    return res
 
 
 def render(res):
@@ -174,7 +199,16 @@ def render(res):
         who = "" if e.ours else " [OTHER DEVICE %s]" % e.addr
         out.append("%9.3f  %-16s %s%s" % ((e.t - t0).total_seconds(), e.kind, e.text, who))
     out.append("")
-    out.append("Summary")
+    if len(res["streams"]) > 1:
+        out.append("Streams")
+        for n, st in enumerate(res["streams"], 1):
+            out.append("  #%d at %+.1f s, %.1f s: %d retries, %d down / %d up%s" % (
+                n, (st["stream_start"] - t0).total_seconds(),
+                (st["stream_end"] - st["stream_start"]).total_seconds(), len(st["retries"]),
+                st["downs"], st["ups"], ", OTHER-DEVICE AUDIO" if st["other_device"] else ""))
+        out.append("")
+    out.append("Summary" + (" (stream %d of %d)" % (res["stream_index"], len(res["streams"]))
+                            if len(res["streams"]) > 1 else ""))
     if res["addr"]:
         out.append("  device: %s%s" % (res["addr"], " (inferred)" if res["addr_inferred"] else ""))
     out.append("  window: %s (%.1f s, at %+.1f s)" % (res["window_label"],
@@ -219,6 +253,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("file")
     ap.add_argument("--addr", help="headphones Bluetooth address (default: inferred)")
+    ap.add_argument("--stream", type=int, help="1-based stream number for the summary (default: the last)")
     a = ap.parse_args(argv)
     if a.file.lower().endswith((".pklg", ".pcap", ".pcapng")):
         return report_pklg(a.file)
@@ -226,7 +261,12 @@ def main(argv=None):
     if not events:
         print("no relevant events found in %s" % a.file, file=sys.stderr)
         return 1
-    print(render(analyse(events, a.addr)))
+    try:
+        res = analyse(events, a.addr, a.stream)
+    except ValueError as err:
+        print(err, file=sys.stderr)
+        return 2
+    print(render(res))
     return 0
 
 

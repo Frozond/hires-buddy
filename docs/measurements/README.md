@@ -42,6 +42,10 @@ first `disable` or `reconnect for system audio` after the start, else the end of
 down` is an event (`app-restore`), not an end. With no app line at all the whole log is counted and the
 report says so.
 
+A log with several streams (each `enable:` / `taking over` up to the next `disable`, `reconnect for system
+audio` or `enable:`) gets a "Streams" block with one line per stream; the summary is for the last stream,
+or for the one chosen with `--stream N` (1-based).
+
 ## Metrics
 
 | Metric | Meaning |

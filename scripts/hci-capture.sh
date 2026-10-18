@@ -25,11 +25,12 @@ if [ "$dur" -gt 0 ]; then when="$dur s"; else when="until Ctrl-C"; fi
 echo "Writing $log ($when)"
 # log(1) block-buffers into a file, so the tail of the capture only appears once it is stopped
 # gracefully: after a 1 s pause we send it SIGINT (SIGTERM after 3 s more if it is still alive).
-# A background job of a non-interactive shell starts with SIGINT ignored, hence the subshell
-# (see below) that resets the dispositions before exec.
+# A background job of a non-interactive shell starts with SIGINT ignored, and bash cannot un-ignore a
+# signal that was ignored on entry, so perl resets the dispositions before exec. It also starts `log` in its
+# own session (setsid): a keyboard Ctrl-C then reaches only this script, whose trap does the graceful stop
+# instead of killing `log` on the spot with its buffer unflushed.
 pred='(subsystem == "com.apple.bluetooth") OR (subsystem == "HiResBuddy")'
-# (bash cannot un-ignore a signal that was ignored on entry, so the reset is done by perl)
-/usr/bin/perl -e '$SIG{INT} = $SIG{TERM} = "DEFAULT"; exec @ARGV' \
+/usr/bin/perl -e 'use POSIX (); POSIX::setsid(); $SIG{INT} = $SIG{TERM} = "DEFAULT"; exec @ARGV' \
   /usr/bin/log stream --style compact --info --predicate "$pred" > "$log" &
 pid=$!
 sleeper=""

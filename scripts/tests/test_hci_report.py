@@ -71,6 +71,19 @@ class HciReportTests(unittest.TestCase):
         self.assertIn("(AVDTP_Connect): 0", hci.render(r))
         self.assertIn("none", hci.render(r))
 
+    def testMultipleStreamsAreReportedSeparately(self):
+        r = run("two-streams.log")
+        self.assertEqual(len(r["streams"]), 2)
+        self.assertEqual([len(x["retries"]) for x in r["streams"]], [0, 1])
+        self.assertEqual(len(r["retries"]), 1)  # summary = last stream
+        first = hci.analyse(hci.parse_log(os.path.join(FIX, "two-streams.log")), None, 1)
+        self.assertEqual(len(first["retries"]), 0)
+        text = hci.render(r)
+        self.assertIn("#1", text)
+        self.assertIn("stream 2 of 2", text)
+        with self.assertRaises(ValueError):
+            hci.analyse(hci.parse_log(os.path.join(FIX, "two-streams.log")), None, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
