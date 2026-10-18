@@ -111,7 +111,7 @@ struct PanelView: View {
     private var qualityPicker: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 2) {
-                ForEach(LDACQuality.allCases, id: \.self) { q in
+                ForEach(LDACQuality.manualCases, id: \.self) { q in
                     qualitySegment("\(LDACEncoder.nominalBitrate(quality: q, sampleRate: .hz48000))",
                                    selected: controller.qualityMode == .manual(q),
                                    live: controller.qualityMode == .auto && controller.stats?.quality == q) {
@@ -164,6 +164,7 @@ struct PanelView: View {
             Group {
                 Text("Пакеты: \(s.packets)   Провалы: \(s.dropEvents)   Выброшено: \(String(format: "%.1f", s.discardedSeconds)) с")
                 Text("Аптайм: \(Self.uptime(s.uptime))   Буфер: \(String(format: "%.2f", s.bufferSeconds)) с")
+                if s.sinkDelayMs > 0 { Text("Задержка наушников: \(s.sinkDelayMs) мс") }
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)

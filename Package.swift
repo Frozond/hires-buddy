@@ -16,6 +16,7 @@ let package = Package(
             cSettings: [
                 .headerSearchPath("../../third_party/libldac/src"),
                 .headerSearchPath("../../third_party/libldac/inc"),
+                .headerSearchPath("../../third_party/libldac/abr/inc"),
             ]
         ),
         .target(name: "LDACEncoder", dependencies: ["CLDAC"]),

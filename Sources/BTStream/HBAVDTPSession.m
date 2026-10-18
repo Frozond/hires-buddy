@@ -533,9 +533,27 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
         [self failWithCode:HBErrorSinkDisconnected
                    message:[NSString stringWithFormat:@"sink sent %@", sig == HBAVDTPClose ? @"CLOSE" : @"ABORT"]];
         break;
-    default:                                      // e.g. Delay Report: acknowledged only
+    case HBAVDTPDelayReport:
+        [self handleDelayReport:msg];
+        break;
+    default:                                      // acknowledged only
         break;
     }
+}
+
+/// DELAY_REPORT payload: [ACP SEID << 2, delay high, delay low], the delay in 1/10 ms. A shorter one is ignored.
+- (void)handleDelayReport:(NSData *)msg {
+    if (msg.length < 5) {
+        SLOG(@"ignoring a %lu-byte delay report", (unsigned long)msg.length);
+        return;
+    }
+    const uint8_t *b = msg.bytes;
+    NSUInteger tenths = (NSUInteger)b[3] << 8 | b[4];
+    if (tenths != _sinkDelayTenthsMs) SLOG(@"sink delay %.1f ms", tenths / 10.0);
+    _sinkDelayTenthsMs = tenths;
+    void (^report)(NSUInteger) = self.onSinkDelayReport;
+    if (!report) return;
+    if (NSThread.isMainThread) report(tenths); else dispatch_async(dispatch_get_main_queue(), ^{ report(tenths); });
 }
 
 - (BOOL)endpointFits:(HBAVDTPEndpoint *)ep { return [_codec fitsEndpoint:ep]; }

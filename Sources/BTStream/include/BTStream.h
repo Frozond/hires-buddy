@@ -14,6 +14,7 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
     HBAVDTPClose = 8,
     HBAVDTPSuspend = 9,
     HBAVDTPAbort = 10,
+    HBAVDTPDelayReport = 13,
 };
 
 @interface HBAVDTPEndpoint : NSObject
@@ -289,6 +290,10 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 - (void)switchToCodec:(HBCodecConfig *)codec sampleRateBit:(uint8_t)sfBit NS_SWIFT_NAME(switchCodec(to:sampleRateBit:));
 /// YES while reconfigureWithSampleRateBit: or switchToCodec:sampleRateBit: is in progress.
 @property(readonly) BOOL reconfiguring;
+/// The sink's last AVDTP Delay Report (signal 0x0d: its playback delay, in 1/10 ms); 0 until one arrives.
+@property(readonly) NSUInteger sinkDelayTenthsMs;
+/// Called on the main queue with every Delay Report the sink sends (in 1/10 ms), after sinkDelayTenthsMs is set.
+@property(copy, nullable) void (^onSinkDelayReport)(NSUInteger tenthsMs);
 /// SUSPEND + CLOSE (each waited for at most 1 s), closes the channels, terminates the helper, runs restoreHook
 /// (unless a failure already did), then Closed.
 /// No-op when Idle or Closed.

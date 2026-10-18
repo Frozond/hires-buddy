@@ -148,6 +148,25 @@ static uint8_t SignalOf(NSData *msg) { return msg.length > 1 ? ((const uint8_t *
     XCTAssertEqual(_session.state, HBSessionStreaming);
 }
 
+- (void)testSinkDelayReportIsParsedAndAcked {
+    [self driveToStreaming];
+    XCTAssertEqual(_session.sinkDelayTenthsMs, 0u, @"unknown until the sink reports it");
+    NSMutableArray<NSNumber *> *reports = [NSMutableArray array];
+    _session.onSinkDelayReport = ^(NSUInteger tenthsMs) {
+        XCTAssertTrue(NSThread.isMainThread);
+        [reports addObject:@(tenthsMs)];
+    };
+    [_fake reply:HEX(@"00 0d 0c 03 e8")];                      // label 0, DELAY_REPORT, ACP SEID 3, 1000 × 0.1 ms
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"02 0d"), @"acknowledged");
+    XCTAssertEqual(_session.sinkDelayTenthsMs, 1000u);
+    XCTAssertEqualObjects(reports, @[ @1000 ]);
+    XCTAssertEqual(_session.state, HBSessionStreaming);
+    [_fake reply:HEX(@"10 0d 0c")];                            // truncated: acknowledged, ignored
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"12 0d"));
+    XCTAssertEqual(_session.sinkDelayTenthsMs, 1000u);
+    XCTAssertEqual(reports.count, 1u);
+}
+
 - (void)testSinkDisconnectStopsStreamAndReports {
     [self driveToStreaming];
     [_fake simulateClose];

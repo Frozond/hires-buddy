@@ -1,4 +1,5 @@
 module CLDAC {
     header "ldacBT.h"
+    header "ldacBT_abr.h"
     export *
 }

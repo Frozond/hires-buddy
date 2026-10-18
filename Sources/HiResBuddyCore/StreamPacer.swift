@@ -37,4 +37,13 @@ public final class StreamPacer {
         }
         return audioSent < (t - origin) + lead
     }
+
+    /// How far the sender is behind the pacing clock now: the audio that should already be out (elapsed + lead)
+    /// but is not, in seconds; 0 before the origin or when it is on time. Does not move the clock.
+    public func overdueSeconds(framesAlreadySent: Int) -> Double {
+        let t = now()
+        guard t >= origin else { return 0 }
+        let audioSent = Double(framesAlreadySent) * samplesPerFrame / sampleRate
+        return max(0, (t - origin) + lead - audioSent)
+    }
 }

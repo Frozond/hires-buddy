@@ -1,8 +1,23 @@
 import CLDAC
 
-/// Encode quality mode; raw values match `LDACBT_EQMID_*`.
+/// Encode quality mode; raw values match `LDACBT_EQMID_*`. Cases are in bitrate order (990 → 330 kbps at 48 kHz).
+/// `q0` (492) and `q1` (396) are libldac's intermediate steps between sq and mq: only Sony's ABR picks them
+/// (`LDACABR`); the user chooses among `manualCases`.
 public enum LDACQuality: Int, CaseIterable, Sendable, Codable {
-    case hq = 0, sq = 1, mq = 2
+    case hq = 0, sq = 1, q0 = 3, q1 = 4, mq = 2
+
+    /// The qualities offered for a manual choice: 990 / 660 / 330.
+    public static let manualCases: [LDACQuality] = [.hq, .sq, .mq]
+
+    /// Steps below sq on libldac's connection-priority ladder (hq, sq, q0, q1, mq): 0 for hq/sq/mq, which
+    /// `ldacBT_set_eqmid` accepts directly; q0/q1 are reached from sq with `ldacBT_alter_eqmid_priority`.
+    var stepsBelowSQ: Int {
+        switch self {
+        case .q0: return 1
+        case .q1: return 2
+        default: return 0
+        }
+    }
 }
 
 public enum LDACSampleRate: Int, Sendable {
@@ -54,16 +69,18 @@ public final class LDACEncoder {
     private static let channels = 2
 
     public let sampleRate: LDACSampleRate
-    private let handle: HANDLE_LDAC_BT
+    /// Shared with `LDACABR`, which changes the handle's EQMID itself.
+    let handle: HANDLE_LDAC_BT
     private var currentQuality: LDACQuality
     private var out: [UInt8]
 
     public init(sampleRate: LDACSampleRate, quality: LDACQuality, mtu: Int = 679) throws {
         guard let h = ldacBT_get_handle() else { throw LDACEncoderError.handleAllocationFailed }
+        let base = quality.stepsBelowSQ > 0 ? LDACQuality.sq : quality
         let rc = ldacBT_init_handle_encode(
-            h, Int32(mtu), Int32(quality.rawValue), Int32(LDACBT_CHANNEL_MODE_STEREO),
+            h, Int32(mtu), Int32(base.rawValue), Int32(LDACBT_CHANNEL_MODE_STEREO),
             LDACBT_SMPL_FMT_F32, Int32(sampleRate.rawValue))
-        guard rc == 0 else {
+        guard rc == 0, Self.stepDown(h, quality.stepsBelowSQ) else {
             let code = Int(ldacBT_get_error_code(h))
             ldacBT_free_handle(h)
             throw LDACEncoderError.initFailed(code: code)
@@ -89,11 +106,29 @@ public final class LDACEncoder {
     /// Switches quality on the fly; throws with libldac's error code on failure.
     public func setQuality(_ newValue: LDACQuality) throws {
         guard newValue != currentQuality else { return }
-        guard ldacBT_set_eqmid(handle, Int32(newValue.rawValue)) == 0 else {
-            throw LDACEncoderError.setQualityFailed(code: Int(ldacBT_get_error_code(handle)))
+        let base = newValue.stepsBelowSQ > 0 ? LDACQuality.sq : newValue
+        guard ldacBT_set_eqmid(handle, Int32(base.rawValue)) == 0, Self.stepDown(handle, newValue.stepsBelowSQ) else {
+            let code = Int(ldacBT_get_error_code(handle))
+            syncQualityFromHandle()
+            throw LDACEncoderError.setQualityFailed(code: code)
         }
         currentQuality = newValue
     }
+
+    /// `steps` steps towards connection on libldac's EQMID ladder (sq → q0 → q1).
+    private static func stepDown(_ h: HANDLE_LDAC_BT, _ steps: Int) -> Bool {
+        (0..<steps).allSatisfy { _ in ldacBT_alter_eqmid_priority(h, LDACBT_EQMID_INC_CONNECTION) == 0 }
+    }
+
+    /// Re-reads the EQMID from the handle (after `ldac_ABR_Proc` changed it).
+    func syncQualityFromHandle() {
+        let eqmid = Int(ldacBT_get_eqmid(handle))
+        if let q = LDACQuality(rawValue: eqmid) { currentQuality = q }
+    }
+
+    /// libldac's bitrate for the last frames encoded, in kbit/s (`ldacBT_get_bitrate`; set by `encode`, not by a
+    /// quality switch).
+    public var bitrateFromHandle: Int { Int(ldacBT_get_bitrate(handle)) }
 
     /// Samples per channel in one LDAC frame: 128 up to 48 kHz, 256 at 88.2/96 kHz.
     public var samplesPerFrame: Int {
@@ -136,6 +171,8 @@ public final class LDACEncoder {
         switch quality {
         case .hq: return highRate ? 990 : 909
         case .sq: return highRate ? 660 : 606
+        case .q0: return highRate ? 492 : 452
+        case .q1: return highRate ? 396 : 363
         case .mq: return highRate ? 330 : 303
         }
     }

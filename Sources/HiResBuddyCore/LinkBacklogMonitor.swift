@@ -14,20 +14,27 @@ public struct LinkSample: Sendable, Equatable {
     public let queuedSeconds: Double
     /// Cumulative times the pacer dropped the backlog because the sender stalled (the stream's `dropEvents`).
     public let dropEvents: Int
+    /// Packets in the sender's queue that the pacer wanted out more than a send tick ago and are still there (the
+    /// transport did not take them): the part of the queue that is backlog, not the steady-state lead.
+    public let overduePackets: Int
+    /// The sink's playback delay from its last AVDTP Delay Report, in ms; 0 while unknown.
+    public let sinkDelayMs: Int
     public let at: TimeInterval
 
     public init(backlogBytes: Int, writeErrors: Int, backpressureTicks: Int = 0, queuedSeconds: Double = 0,
-                dropEvents: Int = 0, at: TimeInterval) {
+                dropEvents: Int = 0, overduePackets: Int = 0, sinkDelayMs: Int = 0, at: TimeInterval) {
         self.backlogBytes = backlogBytes
         self.writeErrors = writeErrors
         self.backpressureTicks = backpressureTicks
         self.queuedSeconds = queuedSeconds
         self.dropEvents = dropEvents
+        self.overduePackets = overduePackets
+        self.sinkDelayMs = sinkDelayMs
         self.at = at
     }
 }
 
-/// Samples the transport for `AutoQualityController`: called on the stream queue every 100 ms; not thread-safe.
+/// Samples the transport for `AutoQualityController` / Sony's ABR (`ABRQueueDepth`): called on the stream queue every 100 ms; not thread-safe.
 ///
 /// Caveat: the backlog is `getsockopt(fd, SOL_SOCKET, SO_NWRITE)`, which macOS only fills for sockets with a real
 /// send queue. A unix-domain socket always reports 0 (writes go straight into the peer's receive buffer), and TCP
@@ -45,9 +52,10 @@ public final class LinkBacklogMonitor {
     }
 
     public func sample(writeErrors: Int, backpressureTicks: Int = 0, queuedSeconds: Double = 0,
-                       dropEvents: Int = 0) -> LinkSample {
+                       dropEvents: Int = 0, overduePackets: Int = 0, sinkDelayMs: Int = 0) -> LinkSample {
         LinkSample(backlogBytes: Self.backlog(of: fd), writeErrors: writeErrors, backpressureTicks: backpressureTicks,
-                   queuedSeconds: queuedSeconds, dropEvents: dropEvents, at: now())
+                   queuedSeconds: queuedSeconds, dropEvents: dropEvents, overduePackets: overduePackets,
+                   sinkDelayMs: sinkDelayMs, at: now())
     }
 
     static func backlog(of fd: Int32) -> Int {

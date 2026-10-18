@@ -1,13 +1,15 @@
 import Foundation
 import LDACEncoder
 
-/// LDAC quality: chosen by the user, or picked from the link's health by `AutoQualityController`.
+/// LDAC quality: chosen by the user, or picked from the link's health — by Sony's ABR (`LDACABR`), or by
+/// `AutoQualityController` where ABR is not available.
 public enum QualityMode: Equatable, Hashable, Codable, Sendable {
     case manual(LDACQuality)
     case auto
 }
 
-/// Steps the LDAC quality down when the link cannot keep up and back up after a quiet minute.
+/// Steps the LDAC quality down when the link cannot keep up and back up after a quiet minute. The fallback for Auto:
+/// the stream runs Sony's ABR (`LDACABR`) instead whenever it can be set up for the LDAC encoder.
 ///
 /// Down one step (hq → sq → mq) when any of these shows a struggling link:
 /// - the pacer dropped the backlog (`dropEvents` grew: the sender stalled) — at once;
@@ -165,8 +167,11 @@ public final class AutoQualityController {
         quietSince = nil
     }
 
-    /// `by` 1 = one step lower quality (hq → sq → mq), -1 = one step higher; nil past either end.
+    /// `by` 1 = one step lower quality (hq → sq → mq), -1 = one step higher; nil past either end. From ABR's
+    /// intermediate q0/q1 (when Auto falls back to this controller mid-stream) down is mq, up is sq.
     private static func step(_ q: LDACQuality, by delta: Int) -> LDACQuality? {
-        LDACQuality(rawValue: q.rawValue + delta)
+        let ladder = LDACQuality.manualCases
+        guard let i = ladder.firstIndex(of: q) else { return delta > 0 ? .mq : .sq }
+        return ladder.indices.contains(i + delta) ? ladder[i + delta] : nil
     }
 }
