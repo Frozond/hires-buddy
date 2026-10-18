@@ -327,8 +327,8 @@ final class SessionControllerTests: XCTestCase {
         h.controller.setEnabled(true)
         h.link.connected = [false, true]
         h.recorder.sessions[0].sinkCount = 3              // free sink endpoints answered, none with LDAC
-        h.recorder.sessions[0].move(to: .failed, error: HBSessionError(.errorNoLDAC))
-        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают LDAC"))
+        h.recorder.sessions[0].move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
+        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают Hi-Res кодеки"))
         XCTAssertEqual(h.defaults.object(forKey: "ldacRates.\(xm4.id)") as? Int, 0)
         XCTAssertEqual(h.controller.selected?.ldacSampleRates, 0)
         h.directory.devices.append(xm4Output)
@@ -353,7 +353,7 @@ final class SessionControllerTests: XCTestCase {
         h.controller.setEnabled(true)
         h.link.connected = [false, true]
         h.recorder.sessions[0].sinkCount = 0              // every sink endpoint in use (multipoint, another host)
-        h.recorder.sessions[0].move(to: .failed, error: HBSessionError(.errorNoLDAC))
+        h.recorder.sessions[0].move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
         guard case .error(let message) = h.controller.phase else { return XCTFail("phase \(h.controller.phase)") }
         XCTAssertTrue(message.contains("занят"), message)
         XCTAssertNil(h.defaults.object(forKey: "ldacRates.\(xm4.id)"), "nothing learned about LDAC")
@@ -368,11 +368,99 @@ final class SessionControllerTests: XCTestCase {
         h.link.connected = [false, true]
         h.recorder.sessions[1].sinkCount = 2
         h.recorder.sessions[1].rates = 0x20
-        h.recorder.sessions[1].move(to: .failed, error: HBSessionError(.errorNoLDAC))
+        h.recorder.sessions[1].move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
         XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают LDAC 48 кГц стерео"))
         XCTAssertNil(h.defaults.object(forKey: "ldacRates.\(xm4.id)"))
         h.directory.devices.append(xm4Output)
         await spin(until: { !h.controller.isReturningHeadphones })
+    }
+
+    // MARK: - Fast failures
+
+    func testPrivateAPIUnavailableShowsErrorImmediately() async {
+        var timing = Harness.fastTiming
+        timing.reconnectTimeout = 30
+        let h = Harness(timing: timing)
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        let session = h.recorder.sessions[0]
+        session.didTakeOver = false                         // the preflight failed before any takeover
+        h.directory.devices.append(xm4Output)               // so the headphones' output never went away
+
+        let failedAt = Date()
+        session.move(to: .failed, error: NSError(
+            domain: HBErrorDomain, code: HBSessionError.errorPrivateAPIUnavailable.rawValue,
+            userInfo: [NSLocalizedDescriptionKey: "private Bluetooth API unavailable"]))
+        XCTAssertLessThan(Date().timeIntervalSince(failedAt), 1)
+        guard case .error(let message) = h.controller.phase else { return XCTFail("phase \(h.controller.phase)") }
+        XCTAssertTrue(message.contains("код 7"), message)
+        XCTAssertFalse(h.controller.isReturningHeadphones, "no takeover: no wait for a reconnect")
+        XCTAssertNil(h.controller.streamer)
+        XCTAssertEqual(h.directory.defaultOutput, xm4Output.id, "output restored")
+        XCTAssertEqual(h.controller.statusLine, message)
+        XCTAssertNil(h.controller.statusNote)
+        XCTAssertTrue(h.controller.canEnable, "a retry is possible at once")
+        XCTAssertFalse(session.stopCalled)
+    }
+
+    func testNoHiResCodecFailsFastAndRestores() async {
+        var timing = Harness.fastTiming
+        timing.reconnectTimeout = 30
+        let h = Harness(timing: timing)
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        let session = h.recorder.sessions[0]
+        session.sinkCount = 2                               // DISCOVER: SBC and AAC sinks only
+        session.rates = 0
+
+        let failedAt = Date()
+        session.move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
+        XCTAssertLessThan(Date().timeIntervalSince(failedAt), 1)
+        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают Hi-Res кодеки"))
+        XCTAssertNotEqual(h.directory.defaultOutput, hiresBuddy.id, "output restored at once")
+        XCTAssertTrue(h.controller.isReturningHeadphones, "took over: the headphones are on their way back")
+        XCTAssertEqual(h.controller.statusLine, "Наушники не поддерживают Hi-Res кодеки", "the error, not «Возвращаю…»")
+        XCTAssertEqual(h.controller.statusNote, "возвращаю наушники…")
+
+        h.link.connected = [false, true]                    // the restore hook drops the link, macOS reconnects
+        h.directory.devices.append(xm4Output)
+        await spin(until: { !h.controller.isReturningHeadphones })
+        XCTAssertFalse(h.controller.isReturningHeadphones)
+        XCTAssertLessThan(Date().timeIntervalSince(failedAt), 2, "back with the reconnect, not after 30 s")
+        XCTAssertEqual(h.directory.defaultOutput, xm4Output.id)
+        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают Hi-Res кодеки"))
+        XCTAssertNil(h.controller.statusNote)
+    }
+
+    func testStreamFailureWithoutTakeoverStillWaitsForTheReturn() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        h.recorder.sessions[0].didTakeOver = false          // the headphones were not connected at enable
+        h.recorder.sessions[0].move(to: .streaming)
+        h.link.connected = [true]
+        h.capture.fail(HBError.sampleRateChanged(expected: 48000, actual: 96000))
+        XCTAssertTrue(h.recorder.sessions[0].stopCalled, "the Streamer stopped the session: its restore hook runs")
+        XCTAssertTrue(h.controller.isReturningHeadphones, "so the reconnect is still waited for")
+        h.link.connected = [false, true]
+        h.directory.devices.append(xm4Output)
+        await spin(until: { !h.controller.isReturningHeadphones })
+        XCTAssertEqual(h.directory.defaultOutput, xm4Output.id)
+    }
+
+    func testReturningAfterAStopShowsOnlyTheReturn() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        h.recorder.sessions[0].move(to: .streaming)
+        h.link.connected = [true]
+        h.controller.setEnabled(false)
+        XCTAssertTrue(h.controller.isReturningHeadphones)
+        XCTAssertEqual(h.controller.statusLine, "Возвращаю наушники системе…")
+        XCTAssertNil(h.controller.statusNote)
+        h.link.connected = [false, true]
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.controller.phase == .off })
     }
 
     func testDriverInstallFailureStopsAtOnce() async {
@@ -529,6 +617,8 @@ private final class FakeSession: HBAVDTPSession {
     private(set) var stopCalled = false
     var rates: UInt8 = 0
     var sinkCount = 0
+    /// As after a takeover (connected headphones) unless a test says otherwise.
+    var didTakeOver = true
 
     init() {
         var sig: [Int32] = [-1, -1], transport: [Int32] = [-1, -1]
@@ -543,6 +633,7 @@ private final class FakeSession: HBAVDTPSession {
     override var state: HBSessionState { fakeState }
     override var discoveredLDACRates: UInt8 { rates }
     override var discoveredSinkCount: UInt { UInt(sinkCount) }
+    override var tookOver: Bool { didTakeOver }
     override var transportFD: Int32 { fakeState == .streaming || fakeState == .suspended ? fds[1] : -1 }
 
     override func start(withSampleRateBit sfBit: UInt8) {

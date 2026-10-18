@@ -488,6 +488,26 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
     XCTAssertEqual(restored, 0, @"the stream was up and the link is gone: nothing to give back");
 }
 
+- (void)testTookOverOnlyAfterATakeover {
+    XCTAssertFalse(_session.tookOver, @"nothing done yet");
+    [self driveToStreaming];
+    XCTAssertFalse(_session.tookOver, @"the test init never drops macOS's link");
+    [_session setValue:@YES forKey:@"tookOver"];                       // what closeConnection in a takeover sets
+    XCTAssertTrue(_session.tookOver);
+}
+
+- (void)testTookOverStaysNoWhenPreflightFails {
+    _session.privateAPIPreflight = ^BOOL { return NO; };
+    [_session startWithSampleRateBit:0x10];
+    XCTAssertEqual(_recorder.lastError.code, HBErrorPrivateAPIUnavailable);
+    XCTAssertFalse(_session.tookOver, @"the preflight runs before any takeover");
+}
+
+- (void)testNoHiResCodecKeepsTheOldNameAndValue {
+    XCTAssertEqual(HBErrorNoHiResCodec, 2);
+    XCTAssertEqual(HBErrorNoLDAC, HBErrorNoHiResCodec);
+}
+
 - (void)testSetupRejectWithoutWayToReopenFails {
     [_session startWithSampleRateBit:0x10];
     [self replyDiscoverAndCaps:YES];

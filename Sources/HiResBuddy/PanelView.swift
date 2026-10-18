@@ -20,7 +20,7 @@ struct PanelView: View {
             if !isOn && !isBusy, let selected = controller.selected, selected.isConnected {
                 switch selected.ldacSampleRates {
                 case nil: Text("Кодек определится при первом включении").font(.caption).foregroundStyle(.secondary)
-                case 0?: Text("Наушники не поддерживают LDAC (повторить попытку?)").font(.caption).foregroundStyle(.secondary)
+                case 0?: Text("Наушники не поддерживают Hi-Res кодеки (повторить попытку?)").font(.caption).foregroundStyle(.secondary)
                 default: EmptyView()
                 }
             }
@@ -46,20 +46,11 @@ struct PanelView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(controller.selected?.name ?? "Наушники не выбраны").font(.headline)
-            Text(status).font(.subheadline).foregroundStyle(statusColor)
-        }
-    }
-
-    private var status: String {
-        // The headphones went away by themselves: nothing is being returned, say what happened.
-        if controller.headphonesLeft, case .error(let message) = controller.phase { return message }
-        if controller.isReturningHeadphones || controller.phase == .stopping { return "Возвращаю наушники системе…" }
-        switch controller.phase {
-        case .off: return controller.selected?.isConnected == true ? "Подключены · системный звук macOS" : "Не подключены"
-        case .connecting: return "Подключаю LDAC…"
-        case .streaming: return "\(controller.stats?.codecName ?? "LDAC") · поток идёт"
-        case .stopping: return "Останавливаю…"
-        case .error(let message): return message
+            // A failure's text stays the main line; the return to macOS is only a small note under it.
+            Text(controller.statusLine).font(.subheadline).foregroundStyle(statusColor)
+            if let note = controller.statusNote {
+                Text(note).font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 

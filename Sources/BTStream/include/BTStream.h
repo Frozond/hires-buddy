@@ -94,7 +94,8 @@ extern NSErrorDomain const HBErrorDomain;
 /// Named HBSessionError (not HBError) so it does not clash with a Swift-side HBError in HiResBuddyCore.
 typedef NS_ERROR_ENUM(HBErrorDomain, HBSessionError) {
     HBErrorSinkRejected = 1,        // sink answered a setup command with a reject
-    HBErrorNoLDAC = 2,              // no free sink endpoint offers LDAC at the requested rate in stereo
+    HBErrorNoHiResCodec = 2,        // no free sink endpoint offers a Hi-Res codec (LDAC) at the requested rate in stereo
+    HBErrorNoLDAC = HBErrorNoHiResCodec, // stage-1 name, kept as an alias
     HBErrorSinkDisconnected = 3,    // signaling channel closed or unwritable, or the sink sent CLOSE/ABORT
     HBErrorChannelOpenFailed = 4,   // signaling channel could not be opened (after retries)
     HBErrorTransportFailed = 5,     // helper could not hand over the transport channel
@@ -144,9 +145,12 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// GET_CAPABILITIES with LDAC this negotiation, OR-ed; 0 when none had LDAC (or before any answered). Lets the
 /// app learn a device's LDAC support from a real session instead of probing it.
 @property(readonly) uint8_t discoveredLDACRates;
-/// Free (not in-use) sink endpoints the last DISCOVER returned; 0 before DISCOVER. With HBErrorNoLDAC: 0 means
+/// Free (not in-use) sink endpoints the last DISCOVER returned; 0 before DISCOVER. With HBErrorNoHiResCodec: 0 means
 /// every endpoint was in use (says nothing about LDAC); > 0 with discoveredLDACRates == 0 means none has LDAC.
 @property(readonly) NSUInteger discoveredSinkCount;
+/// YES once this session dropped macOS's link (closeConnection in the takeover); never for the test inits. A failure
+/// before that (e.g. HBErrorPrivateAPIUnavailable) leaves the headphones with macOS: there is nothing to wait for.
+@property(readonly) BOOL tookOver;
 /// Gives A2DP back to macOS; runs at most once, before the Closed/Failed callback: on stopAndRestoreSystemAudio,
 /// and on any failure after a takeover — except when the headphones left on their own (linkProbe says the link is
 /// down) on a Failed HBErrorSinkDisconnected, or on a stop after the stream had been configured: then there is

@@ -14,7 +14,9 @@ import os
 /// restore hook drops and re-pages the link) and restores the output again, retrying while only the fallback
 /// output exists; the same sequence as `hiresbuddy-cli system`. When the headphones left on their own (the session
 /// failed with HBErrorSinkDisconnected and the link is down) nothing pages them back: the wait is short and the
-/// error stays on screen. Quitting never waits for that, and a second quit cuts any wait short.
+/// error stays on screen. A session that failed before taking the link over (e.g. the private-API preflight) is not
+/// waited for at all: the output is restored and the error shown at once.
+/// Quitting never waits for headphones that left, and a second quit cuts any wait short.
 @MainActor
 public final class SessionController: ObservableObject {
     public enum Phase: Equatable { case off, connecting, streaming, stopping, error(String) }
@@ -23,9 +25,8 @@ public final class SessionController: ObservableObject {
     struct Timing {
         var reconnectPoll: TimeInterval = 0.25
         /// After Closed, or Failed after a takeover: the restore hook needs the link to drop, then re-pages it.
+        /// A session that failed before any takeover is not waited for at all.
         var reconnectTimeout: TimeInterval = 80
-        /// After Failed without a takeover there is little to wait for.
-        var failedWithoutTakeoverTimeout: TimeInterval = 5
         /// After the headphones left on their own (link down): nothing pages them back; only a quick return counts.
         var headphonesLeftTimeout: TimeInterval = 5
         /// The headphones' CoreAudio output appears a moment after the link is back.
@@ -64,8 +65,28 @@ public final class SessionController: ObservableObject {
     /// The "HiRes Buddy" virtual device is present (as of the last `recheckDriver`).
     @Published public private(set) var driverInstalled = false
 
+    /// The panel's status line. A failure's text stays the main line even while the headphones are on their way
+    /// back to macOS (see `statusNote`); a plain stop shows the return itself.
+    public var statusLine: String {
+        if case .error(let message) = phase { return message }
+        if isReturningHeadphones || phase == .stopping { return "Возвращаю наушники системе…" }
+        switch phase {
+        case .off: return selected?.isConnected == true ? "Подключены · системный звук macOS" : "Не подключены"
+        case .connecting: return "Подключаю LDAC…"
+        case .streaming: return "\(stats?.codecName ?? "LDAC") · поток идёт"
+        case .stopping, .error: return ""   // handled above
+        }
+    }
+
+    /// A small secondary line under `statusLine`: set while returning the headphones after a failure (not when
+    /// they left on their own — nothing is being returned then).
+    public var statusNote: String? {
+        guard case .error = phase, isReturningHeadphones, !headphonesLeft else { return nil }
+        return "возвращаю наушники…"
+    }
+
     /// The selected headphones are connected and the driver is installed. LDAC support does not gate it: unknown
-    /// is learned by trying (a session without LDAC fails fast with HBErrorNoLDAC), and a cached "no LDAC" is only
+    /// is learned by trying (a session without LDAC fails fast with HBErrorNoHiResCodec), and a cached "no LDAC" is only
     /// shown as a hint — the toggle stays available for a retry.
     public var canEnable: Bool {
         guard let selected else { return false }
@@ -88,9 +109,8 @@ public final class SessionController: ObservableObject {
     private let installer: @MainActor () async throws -> Void
     private let timing: Timing
     private let log = Logger(subsystem: "HiResBuddy", category: "app")
-    /// Address of the headphones being streamed to; whether the session took the link over from macOS.
+    /// Address of the headphones being streamed to.
     private var address = ""
-    private var takeover = false
     private var quitCompletions: [@MainActor () -> Void] = []
 
     public convenience init() {
@@ -202,7 +222,6 @@ public final class SessionController: ObservableObject {
             return fail("Не удалось сделать HiRes Buddy выходом по умолчанию (\(error))")
         }
         address = target.id
-        takeover = isConnected(target.id)
         // The driver applies the Mac's volume itself: the Streamer's gain stays 1.
         let session = makeSession(device)
         self.session = session
@@ -210,7 +229,7 @@ public final class SessionController: ObservableObject {
         streamer.onStats = { [weak self] in self?.stats = $0 }
         streamer.onStateChange = { [weak self] state, err in self?.sessionChanged(state, err) }
         self.streamer = streamer
-        log.info("enable: \(target.name, privacy: .public) \(target.id, privacy: .public), \(String(describing: self.quality), privacy: .public), takeover \(self.takeover)")
+        log.info("enable: \(target.name, privacy: .public) \(target.id, privacy: .public), \(String(describing: self.quality), privacy: .public)")
         do { try streamer.start(source: capture) } catch {
             self.streamer = nil
             self.session = nil
@@ -280,12 +299,15 @@ public final class SessionController: ObservableObject {
             log.error("session failed: \(err.map { "\($0)" } ?? "?", privacy: .public)")
             if phase != .stopping { phase = .error(Self.describe(err, session: session)) }
             // "No LDAC" only when free sink endpoints answered and none had it; all in use says nothing.
-            if Self.isNoLDAC(err), let session, session.discoveredSinkCount > 0, session.discoveredLDACRates == 0 {
+            if Self.isNoHiResCodec(err), let session, session.discoveredSinkCount > 0, session.discoveredLDACRates == 0 {
                 rememberLDACRates(0, for: address)
             }
             let left = Self.isSinkDisconnected(err) && !isConnected(address)
             if left { log.info("the headphones left (link down): not waiting for a reconnect") }
-            sessionEnded(failed: true, headphonesLeft: left)
+            // The session gives A2DP back on its own failures only after a takeover; a Streamer-side failure
+            // stopped the session, which gives it back regardless.
+            let returning = session?.tookOver == true || !Self.isSessionError(err)
+            sessionEnded(failed: true, headphonesLeft: left, returning: returning)
         default:
             break
         }
@@ -294,15 +316,19 @@ public final class SessionController: ObservableObject {
     /// Restores the output at once (usually onto the fallback: the headphones' output is gone during the stream),
     /// then waits for the restore hook's reconnect before restoring again.
     /// `headphonesLeft`: the link is already down and nothing pages it: a short wait for them to come back by
-    /// themselves (already "seen disconnected").
-    private func sessionEnded(failed: Bool, headphonesLeft left: Bool = false) {
+    /// themselves (already "seen disconnected"). `returning` NO: the session failed before taking the link over —
+    /// the headphones never left macOS, so the output is restored and the stream is over at once.
+    private func sessionEnded(failed: Bool, headphonesLeft left: Bool = false, returning: Bool = true) {
         guard streamer != nil, !isReturningHeadphones else { return }
         stats = nil
         restoreOutput()
+        if failed && !left && !returning {
+            log.info("failed before any takeover: nothing to wait for")
+            return finishReturn()
+        }
         isReturningHeadphones = true
         headphonesLeft = left
-        let seconds = left ? timing.headphonesLeftTimeout
-            : failed && !takeover ? timing.failedWithoutTakeoverTimeout : timing.reconnectTimeout
+        let seconds = left ? timing.headphonesLeftTimeout : timing.reconnectTimeout
         let checks = Int((seconds / timing.reconnectPoll).rounded())
         if left && !quitCompletions.isEmpty { return finishReturn() }   // a quit is waiting: nothing to wait for
         waitForReconnect(sawDisconnect: left, checksLeft: checks, streamer: streamer)
@@ -435,14 +461,19 @@ public final class SessionController: ObservableObject {
         return e.domain == HBErrorDomain && e.code == HBSessionError.errorSinkDisconnected.rawValue
     }
 
-    static func isNoLDAC(_ err: Error?) -> Bool {
+    static func isNoHiResCodec(_ err: Error?) -> Bool {
         guard let e = err as NSError? else { return false }
-        return e.domain == HBErrorDomain && e.code == HBSessionError.errorNoLDAC.rawValue
+        return e.domain == HBErrorDomain && e.code == HBSessionError.errorNoHiResCodec.rawValue
     }
 
-    /// `describe`, telling apart the HBErrorNoLDAC cases the session can see.
+    /// An HBAVDTPSession failure (not a Streamer-side StreamFailure).
+    static func isSessionError(_ err: Error?) -> Bool {
+        (err as NSError?)?.domain == HBErrorDomain
+    }
+
+    /// `describe`, telling apart the HBErrorNoHiResCodec cases the session can see.
     static func describe(_ err: Error?, session: HBAVDTPSession?) -> String {
-        guard Self.isNoLDAC(err), let session else { return describe(err) }
+        guard Self.isNoHiResCodec(err), let session else { return describe(err) }
         if session.discoveredSinkCount == 0 { return "Аудиоканал наушников занят (другое устройство?) — повторите попытку" }
         if session.discoveredLDACRates != 0 { return "Наушники не поддерживают LDAC 48 кГц стерео" }
         return describe(err)
@@ -464,7 +495,7 @@ public final class SessionController: ObservableObject {
         let detail = " (код \(e.code): \(e.localizedDescription))"
         switch HBSessionError.Code(rawValue: e.code) {
         case .errorSinkRejected?: return "Наушники отклонили LDAC-поток"
-        case .errorNoLDAC?: return "Наушники не поддерживают LDAC"
+        case .errorNoHiResCodec?: return "Наушники не поддерживают Hi-Res кодеки"
         case .errorSinkDisconnected?: return "Наушники отключились"
         case .errorChannelOpenFailed?: return "Не удалось подключиться к наушникам" + detail
         case .errorTransportFailed?: return "Не удалось открыть аудиоканал (hiresbuddy-transport)"

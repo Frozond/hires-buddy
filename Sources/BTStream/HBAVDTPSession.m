@@ -403,7 +403,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 
 - (void)queryNextCapabilities {
     if (_sinks.count == 0) {
-        [self failWithCode:HBErrorNoLDAC message:@"no sink endpoint supports LDAC at this rate in stereo"];
+        [self failWithCode:HBErrorNoHiResCodec message:@"no sink endpoint supports LDAC at this rate in stereo"];
         return;
     }
     _acp = _sinks.firstObject.seid;
