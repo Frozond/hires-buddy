@@ -180,14 +180,12 @@ public final class Streamer {
     static let defaultMTU = 679
 
     /// The MTU to size `codec`'s packets for on a transport whose outgoing MTU is `transportMTU` (0 = unknown:
-    /// `defaultMTU`). aptX HD fills it: (mtu − 12) / 6 codewords. LDAC cannot go below 679 (libldac refuses a
-    /// smaller MTU and always packs at most 661 bytes, the 2-DH5 payload), so a smaller transport MTU still gets 679.
+    /// `defaultMTU`). aptX HD fills it: (mtu − 12) / 6 codewords. LDAC always gets 679: libldac refuses a smaller
+    /// MTU and packs for 679 (tx_size = LDACBT_MTU_REQUIRED, 661 payload bytes) whatever larger MTU it is given,
+    /// so its encoder is never remade for the MTU alone.
     static func encoderMTU(transportMTU: UInt16, codec: CodecKind) -> Int {
-        guard transportMTU > 0 else { return defaultMTU }
-        switch codec {
-        case .aptxHD: return Int(transportMTU)
-        case .ldac: return max(defaultMTU, Int(transportMTU))
-        }
+        guard transportMTU > 0, codec == .aptxHD else { return defaultMTU }
+        return Int(transportMTU)
     }
     private let log = Logger(subsystem: "HiResBuddy", category: "stream")
 
@@ -368,7 +366,7 @@ public final class Streamer {
             return false
         }
         log.info("transport MTU \(transportMTU): \(kind.displayName, privacy: .public) packets sized for \(mtu) bytes")
-        engine.queue.sync { engine.switchEncoder(encoder, sampleRate: hz) }
+        engine.queue.sync { engine.switchEncoder(encoder, sampleRate: hz, renegotiated: false) }
         encoderMTU = mtu
         return true
     }
@@ -616,8 +614,9 @@ final class StreamEngine: @unchecked Sendable {
     /// A new source rate or codec: paused until `resume(fd:)`; what is queued or pending (old encoder) is dropped,
     /// the pacer is rebuilt for the new rate and the pre-roll starts over on resume. Counters, the RTP sequence and
     /// timestamps carry on. Same codec: the quality (Auto's included) carries over. Another codec: Auto restarts on
-    /// LDAC (from the new encoder's hq) and stops under aptX HD.
-    func switchEncoder(_ encoder: any AudioCodec, sampleRate: Int) {
+    /// LDAC (from the new encoder's hq) and stops under aptX HD. `renegotiated` false (the same stream, only resized
+    /// for the transport's MTU): the sink's delay and its floor are kept.
+    func switchEncoder(_ encoder: any AudioCodec, sampleRate: Int, renegotiated: Bool = true) {
         setPaused(true)
         discardQueue()   // never sent (old encoder): counted, and the sink sees the sequence continue
         discard(pcmFrames: pending.count / 2)
@@ -629,8 +628,10 @@ final class StreamEngine: @unchecked Sendable {
         self.encoder = encoder
         abr = nil   // it drives the old encoder's handle
         // the session renegotiates the stream: its Delay Reports start over (the session cleared its value too)
-        abrDepth.resetDelayFloor()
-        sinkDelayMs = 0
+        if renegotiated {
+            abrDepth.resetDelayFloor()
+            sinkDelayMs = 0
+        }
         if sameCodec {
             if (encoder as? QualityAdjustable)?.quality != wanted { setQuality(wanted) }
             if hadABR { setMode(mode) }   // ABR again, on the new encoder (the queue was cleared: fresh history)

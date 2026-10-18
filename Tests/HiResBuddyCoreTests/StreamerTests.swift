@@ -425,7 +425,7 @@ final class StreamerTests: XCTestCase {
         XCTAssertEqual(Streamer.encoderMTU(transportMTU: 0, codec: .aptxHD), 679, "unknown: the 679 fallback")
         XCTAssertEqual(Streamer.encoderMTU(transportMTU: 0, codec: .ldac), 679)
         XCTAssertEqual(Streamer.encoderMTU(transportMTU: 672, codec: .ldac), 679, "libldac cannot go below 679")
-        XCTAssertEqual(Streamer.encoderMTU(transportMTU: 1017, codec: .ldac), 1017)
+        XCTAssertEqual(Streamer.encoderMTU(transportMTU: 1017, codec: .ldac), 679, "libldac packs for 679 anyway: no refit")
         let aptx = try XCTUnwrap(try CodecKind.aptxHD.makeEncoder(sampleRate: .hz48000, quality: .hq, mtu: 672) as? AptXHDEncoder)
         XCTAssertEqual(aptx.codewordsPerPacket, (672 - 12) / 6, "110 codewords: 660 bytes + the RTP header = 672")
         let ldac = try XCTUnwrap(try CodecKind.ldac.makeEncoder(sampleRate: .hz48000, quality: .hq, mtu: 1017) as? LDACEncoder)
@@ -465,6 +465,22 @@ final class StreamerTests: XCTestCase {
         XCTAssertTrue(packets.allSatisfy { $0.count == 672 })
         let seqs = packets.map { UInt16($0[2]) << 8 | UInt16($0[3]) }
         XCTAssertEqual(seqs, (0..<seqs.count).map { UInt16($0) })
+    }
+
+    func testSinkDelayReportSurvivesTheMTURefit() throws {
+        let h = try Harness()
+        h.session.holdsInConnecting = true
+        let streamer = Streamer(session: h.session, codec: .aptxHD, sampleRate: .hz48000, quality: .hq)
+        var reports: [StreamStats] = []
+        streamer.onStats = { reports.append($0) }
+        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
+        h.session.onSinkDelayReport?(1500)      // reported right after SET_CONFIGURATION, before Streaming
+        h.session.mtu = 672
+        h.session.move(to: .streaming)          // the encoder is remade for the MTU: same stream, same delay
+        spin(1.2)
+        streamer.stop()
+        _ = h.reader.finish()
+        XCTAssertEqual(reports.last?.sinkDelayMs, 150)
     }
 
     // MARK: - Codecs
