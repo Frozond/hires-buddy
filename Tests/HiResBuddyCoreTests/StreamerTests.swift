@@ -695,15 +695,13 @@ final class StreamerTests: XCTestCase {
         rig.engine.pump()
         for _ in 0..<250 { rig.tick() }    // 1 s: the pre-roll refills, sending restarts (warm-up)
         XCTAssertEqual(rig.stats.dropEvents, 1)
-        XCTAssertEqual(rig.engine.currentQuality, .q0, "the drop reads as a critical queue (+10) despite the warm-up")
-        var kbps: [Int] = []
+        XCTAssertEqual(rig.engine.currentQuality, .q0, "the drop reads as a critical queue (+6) despite the warm-up")
+        var seen: Set<LDACQuality> = []
         for _ in 0..<(250 * 3) {
             rig.tick()
-            kbps.append(LDACEncoder.nominalBitrate(quality: rig.engine.currentQuality, sampleRate: .hz48000))
+            seen.insert(rig.engine.currentQuality)
         }
-        // the drop's +10 stays in ABR's 0.5 s history one window longer: one more step down (396), none up
-        XCTAssertEqual(Set(kbps), [492, 396])
-        XCTAssertEqual(kbps.last, 396, "no step up within 3 s of a drop")
+        XCTAssertEqual(seen, [.q0], "one drop costs the immediate steps only: no further step down, none up in 3 s")
         _ = rig.finish()
     }
 
@@ -736,6 +734,16 @@ final class StreamerTests: XCTestCase {
         _ = h.reader.finish()
         XCTAssertEqual(reports.last?.sinkDelayMs, 150)
         XCTAssertEqual(streamer.stats.sinkDelayMs, 150)
+        XCTAssertEqual(streamer.stats.sinkDelayReporting, false, "the fake session configured no Delay Reporting")
+    }
+
+    func testRateSwitchClearsTheSinkDelay() throws {
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.engine.sinkDelayMs = 150
+        XCTAssertEqual(rig.stats.sinkDelayMs, 150)
+        rig.engine.switchEncoder(try LDACEncoder(sampleRate: .hz96000, quality: .hq), sampleRate: 96000)
+        XCTAssertEqual(rig.stats.sinkDelayMs, 0, "the renegotiated stream's delay is reported anew")
+        _ = rig.finish()
     }
 
     func testOverduePacketsCountOnlyTheBacklog() throws {
@@ -762,15 +770,19 @@ final class StreamerTests: XCTestCase {
         XCTAssertEqual(m.depth(for: sample(backlog: 2000, ticks: 40, drops: 2, delay: 150)), 3, "SO_NWRITE ÷ 660 B")
         XCTAssertEqual(m.depth(for: sample(ticks: 45, drops: 2, delay: 150)), 5, "new backpressure ticks: each")
         XCTAssertEqual(m.depth(for: sample(ticks: 45, drops: 2, delay: 160)), 0, "delay +10 ms: not yet")
-        XCTAssertEqual(m.depth(for: sample(ticks: 45, drops: 2, delay: 175)), 4, "delay ≥ 20 ms over its floor: +4")
+        XCTAssertEqual(m.depth(for: sample(ticks: 45, drops: 2, delay: 175)), 5, "delay ≥ 20 ms over its floor: +5")
         XCTAssertEqual(m.depth(for: sample(ticks: 45, drops: 2, delay: 175)), 0, "only when it rises")
         XCTAssertFalse(m.lastSampleDropped)
-        XCTAssertEqual(m.depth(for: sample(ticks: 45, drops: 3, delay: 175)), 10, "a pacer drop: +10")
+        XCTAssertEqual(m.depth(for: sample(ticks: 45, drops: 3, delay: 175)), 6, "a pacer drop: +6 (critical)")
         XCTAssertTrue(m.lastSampleDropped)
-        XCTAssertEqual(m.depth(for: sample(overdue: 1, backlog: 700, ticks: 47, drops: 4, delay: 200)), 1 + 1 + 2 + 10 + 4)
+        XCTAssertEqual(m.depth(for: sample(overdue: 1, backlog: 700, ticks: 47, drops: 4, delay: 200)), 1 + 1 + 2 + 6 + 5)
         m.reset()
         XCTAssertEqual(m.depth(for: sample(ticks: 90, drops: 9, delay: 140)), 0, "after a reset: a baseline again")
-        XCTAssertEqual(m.depth(for: sample(ticks: 90, drops: 9, delay: 165)), 4, "the floor survives a reset (150 → 140)")
+        XCTAssertEqual(m.depth(for: sample(ticks: 90, drops: 9, delay: 165)), 5, "the floor survives a reset (150 → 140)")
+        m.resetDelayFloor()   // a rate reconfigure or codec switch
+        XCTAssertEqual(m.depth(for: sample(ticks: 90, drops: 9, delay: 200)), 0, "a baseline, and a new floor")
+        XCTAssertEqual(m.depth(for: sample(ticks: 90, drops: 9, delay: 215)), 0, "15 ms over the new floor (200)")
+        XCTAssertEqual(m.depth(for: sample(ticks: 90, drops: 9, delay: 220)), 5)
     }
 
     func testLDACPacketsStayWellFormedAcrossQualitySwitches() throws {

@@ -34,6 +34,9 @@ public struct StreamStats: Sendable {
     public var backlogBytes: Int = 0
     /// The headphones' playback delay from their last AVDTP Delay Report, in ms; 0 while unknown.
     public var sinkDelayMs: Int = 0
+    /// The stream was configured with Delay Reporting (`HBAVDTPSession.delayReportingConfigured`): only then can
+    /// `sinkDelayMs` ever be known. Not on the XM4.
+    public var sinkDelayReporting: Bool = false
 }
 
 /// Delivers interleaved stereo Float32 in blocks of any size, from any thread (also a real-time one: the
@@ -379,6 +382,8 @@ public final class Streamer {
     }
 
     private func publish(_ s: StreamStats) {
+        var s = s
+        s.sinkDelayReporting = session.delayReportingConfigured
         stats = s
         onStats?(s)
     }
@@ -560,7 +565,9 @@ final class StreamEngine: @unchecked Sendable {
         let hadABR = abr != nil
         self.encoder = encoder
         abr = nil   // it drives the old encoder's handle
-        abrDepth.reset()
+        // the session renegotiates the stream: its Delay Reports start over (the session cleared its value too)
+        abrDepth.resetDelayFloor()
+        sinkDelayMs = 0
         if sameCodec {
             if (encoder as? QualityAdjustable)?.quality != wanted { setQuality(wanted) }
             if hadABR { setMode(mode) }   // ABR again, on the new encoder (the queue was cleared: fresh history)

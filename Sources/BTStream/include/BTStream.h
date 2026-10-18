@@ -29,6 +29,9 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
 @property BOOL supportsAptXHD;
 @property uint8_t aptxHDSampleRates;
 @property uint8_t aptxHDChannelModes;
+/// The endpoint lists the Delay Reporting service capability (category 8, AVDTP 1.3): it sends DELAY_REPORT only
+/// when SET_CONFIGURATION includes it. The XM4's LDAC endpoint does not list it.
+@property BOOL supportsDelayReporting;
 /// The media codec capability as found (for logs): A2DP codec type (0 SBC, 2 AAC, 0xff vendor), and for vendor
 /// codecs the vendor and codec IDs. codecType is 0xfe when the endpoint listed no media codec.
 @property uint8_t codecType;
@@ -92,7 +95,10 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
 /// SET_CONFIGURATION payload: [acp<<2, int<<2], media transport, media codec with `codec`'s value — e.g. aptX HD
 /// 48 kHz stereo: `04 04 01 00 07 0d 00 ff d7 00 00 00 24 00 12 00 00 00 00`.
 + (NSData *)setConfigurationPayloadForSEID:(uint8_t)acp intSEID:(uint8_t)intSeid codec:(HBCodecConfig *)codec;
-/// RECONFIGURE payload: [acp<<2] + the media codec capability only (no media transport, no INT SEID).
+/// The same, plus the Delay Reporting capability (`08 00`) when `delayReporting` (the endpoint offered it).
++ (NSData *)setConfigurationPayloadForSEID:(uint8_t)acp intSEID:(uint8_t)intSeid codec:(HBCodecConfig *)codec
+                            delayReporting:(BOOL)delayReporting;
+/// RECONFIGURE payload: [acp<<2] + the media codec capability only (no media transport, no delay reporting, no INT SEID).
 + (NSData *)reconfigurePayloadForSEID:(uint8_t)acp codec:(HBCodecConfig *)codec;
 /// LDAC forms of the two above.
 + (NSData *)setConfigurationPayloadForSEID:(uint8_t)acp intSEID:(uint8_t)intSeid ldacSampleRateBit:(uint8_t)sfBit channelModeBit:(uint8_t)cmBit;
@@ -290,8 +296,12 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 - (void)switchToCodec:(HBCodecConfig *)codec sampleRateBit:(uint8_t)sfBit NS_SWIFT_NAME(switchCodec(to:sampleRateBit:));
 /// YES while reconfigureWithSampleRateBit: or switchToCodec:sampleRateBit: is in progress.
 @property(readonly) BOOL reconfiguring;
-/// The sink's last AVDTP Delay Report (signal 0x0d: its playback delay, in 1/10 ms); 0 until one arrives.
+/// The sink's last AVDTP Delay Report (signal 0x0d: its playback delay, in 1/10 ms); 0 until one arrives, and
+/// again from the start of a rate reconfigure or codec switch (the new stream's delay is reported anew).
 @property(readonly) NSUInteger sinkDelayTenthsMs;
+/// SET_CONFIGURATION of the current stream included Delay Reporting (the endpoint offered it), so the sink may
+/// send DELAY_REPORT. NO on the XM4, whose LDAC endpoint does not offer it.
+@property(readonly) BOOL delayReportingConfigured;
 /// Called on the main queue with every Delay Report the sink sends (in 1/10 ms), after sinkDelayTenthsMs is set.
 @property(copy, nullable) void (^onSinkDelayReport)(NSUInteger tenthsMs);
 /// SUSPEND + CLOSE (each waited for at most 1 s), closes the channels, terminates the helper, runs restoreHook

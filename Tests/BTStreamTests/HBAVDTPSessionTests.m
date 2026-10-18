@@ -148,6 +148,27 @@ static uint8_t SignalOf(NSData *msg) { return msg.length > 1 ? ((const uint8_t *
     XCTAssertEqual(_session.state, HBSessionStreaming);
 }
 
+- (void)testXM4EndpointDoesNotGetDelayReporting {
+    [self driveToStreaming];                                   // asserts SET_CONFIGURATION without `08 00`
+    XCTAssertFalse(_session.delayReportingConfigured);
+}
+
+- (void)testDelayReportingIsConfiguredWhenTheEndpointOffersIt {
+    [_session startWithSampleRateBit:0x10];
+    [_fake reply:HEX(@"12 01 04 08 08 08 0c 08")];
+    [_fake reply:HEX(@"22 02 01 00 07 06 00 00 ff ff 02 35 08 00")];   // SBC with delay reporting: not chosen
+    [_fake reply:HEX(@"32 02 01 00 07 08 00 02 c0 01 8c 84 e2 00 04 02 02 00")];
+    [_fake reply:HEX(@"42 02 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00 08 00")];
+    NSData *conf = _fake.sent.lastObject;
+    XCTAssertEqual(SignalOf(conf), HBAVDTPSetConfiguration);
+    HBCodecConfig *ldac = [HBCodecConfig ldacWithSampleRateBit:0x10 channelModeBit:0x01];
+    XCTAssertEqualObjects([conf subdataWithRange:NSMakeRange(2, conf.length - 2)],
+                          [HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 codec:ldac delayReporting:YES]);
+    XCTAssertFalse(_session.delayReportingConfigured, @"not before the sink accepts");
+    [_fake reply:HEX(@"52 03")];
+    XCTAssertTrue(_session.delayReportingConfigured);
+}
+
 - (void)testSinkDelayReportIsParsedAndAcked {
     [self driveToStreaming];
     XCTAssertEqual(_session.sinkDelayTenthsMs, 0u, @"unknown until the sink reports it");
@@ -165,6 +186,9 @@ static uint8_t SignalOf(NSData *msg) { return msg.length > 1 ? ((const uint8_t *
     XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"12 0d"));
     XCTAssertEqual(_session.sinkDelayTenthsMs, 1000u);
     XCTAssertEqual(reports.count, 1u);
+    [_session reconfigureWithSampleRateBit:0x20];
+    XCTAssertTrue(_session.reconfiguring);
+    XCTAssertEqual(_session.sinkDelayTenthsMs, 0u, @"a new stream configuration: its delay is reported anew");
 }
 
 - (void)testSinkDisconnectStopsStreamAndReports {

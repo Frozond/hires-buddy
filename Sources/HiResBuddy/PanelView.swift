@@ -164,7 +164,9 @@ struct PanelView: View {
             Group {
                 Text("Пакеты: \(s.packets)   Провалы: \(s.dropEvents)   Выброшено: \(String(format: "%.1f", s.discardedSeconds)) с")
                 Text("Аптайм: \(Self.uptime(s.uptime))   Буфер: \(String(format: "%.2f", s.bufferSeconds)) с")
-                if s.sinkDelayMs > 0 { Text("Задержка наушников: \(s.sinkDelayMs) мс") }
+                if s.sinkDelayReporting {
+                    Text("Задержка наушников: " + (s.sinkDelayMs > 0 ? "\(s.sinkDelayMs) мс" : "—"))
+                }
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)

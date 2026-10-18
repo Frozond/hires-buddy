@@ -43,6 +43,27 @@ static NSData *HEX(NSString *s) {
     XCTAssertTrue(ep.supportsLDAC);
     XCTAssertEqual(ep.ldacSampleRates, 0x3c);
     XCTAssertEqual(ep.ldacChannelModes, 0x07);
+    XCTAssertFalse(ep.supportsDelayReporting, @"the XM4's LDAC endpoint lists no category 8");
+}
+
+- (void)testParseDelayReportingCapability {
+    HBAVDTPEndpoint *ep = [HBAVDTPEndpoint new];
+    [HBAVDTP parseCapabilities:HEX(@"42 02 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00 08 00") into:ep];
+    XCTAssertTrue(ep.supportsDelayReporting);
+    XCTAssertTrue(ep.supportsLDAC, @"the codec is still read");
+    XCTAssertEqual(ep.ldacSampleRates, 0x3c);
+}
+
+- (void)testSetConfigurationCarriesDelayReportingOnlyWhenOffered {
+    HBCodecConfig *c = [HBCodecConfig ldacWithSampleRateBit:0x10 channelModeBit:0x01];
+    NSData *plain = [HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 codec:c];
+    XCTAssertEqualObjects([HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 codec:c delayReporting:NO], plain);
+    NSMutableData *withDelay = [plain mutableCopy];
+    [withDelay appendData:HEX(@"08 00")];
+    XCTAssertEqualObjects([HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 codec:c delayReporting:YES], withDelay);
+    NSData *reconf = [HBAVDTP reconfigurePayloadForSEID:3 codec:c];
+    XCTAssertEqual(((const uint8_t *)reconf.bytes)[1], 7, @"RECONFIGURE: media codec only");
+    XCTAssertEqual(reconf.length, 3 + c.mediaCodecValue.length, @"no delay reporting in RECONFIGURE");
 }
 
 - (void)testParseAACCapabilitiesIsNotLDAC {

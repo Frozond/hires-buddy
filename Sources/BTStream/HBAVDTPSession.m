@@ -70,6 +70,8 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     NSMutableArray<HBAVDTPEndpoint *> *_sinks;  // free sink endpoints still to query
     uint8_t _acp;                               // the sink's seid for our codec (the one queried, while querying)
     uint8_t _fitSEID;                           // first queried endpoint that offers our codec; 0 = none yet
+    BOOL _fitDelayReporting;                    // that endpoint offers Delay Reporting
+    BOOL _requestedDelayReporting;              // the SET_CONFIGURATION in flight includes it
     BOOL _discoveryComplete;                    // every free sink of the last DISCOVER answered GET_CAPABILITIES
     HBAVDTPSignal _pending;                     // command we wait a response for; 0 = none
     uint8_t _pendingLabel;
@@ -426,8 +428,10 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
         _discoveryComplete = YES;
         if (_fitSEID) {
             _acp = _fitSEID;
+            _requestedDelayReporting = _fitDelayReporting;
             [self sendOrFail:HBAVDTPSetConfiguration
-                     payload:[HBAVDTP setConfigurationPayloadForSEID:_acp intSEID:kIntSEID codec:_codec]];
+                     payload:[HBAVDTP setConfigurationPayloadForSEID:_acp intSEID:kIntSEID codec:_codec
+                                                     delayReporting:_requestedDelayReporting]];
             return;
         }
         [self failWithCode:HBErrorNoHiResCodec
@@ -510,6 +514,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     [self resetDiscoveredCodecs];
     _discoveredSinkCount = 0;
     _fitSEID = 0;
+    _fitDelayReporting = NO;
     _discoveryComplete = NO;
     _openAttempts = 0;
     NSUInteger epoch = _epoch;
@@ -588,6 +593,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
         }
         _discoveredSinkCount = _sinks.count;
         _fitSEID = 0;
+        _fitDelayReporting = NO;
         _discoveryComplete = NO;
         [self resetDiscoveredCodecs];
         [self queryNextCapabilities];
@@ -606,13 +612,18 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
         } else {
             SLOG(@"endpoint seid=%d: %@", _acp, ep.codecName);
         }
-        if (!_fitSEID && [self endpointFits:ep]) _fitSEID = _acp;
+        if (!_fitSEID && [self endpointFits:ep]) {
+            _fitSEID = _acp;
+            _fitDelayReporting = ep.supportsDelayReporting;
+        }
         [self queryNextCapabilities];
         break;
     }
     case HBAVDTPSetConfiguration: {
         _negotiatedSampleRateBit = _sfBit;
         _negotiatedCodec = _codec;
+        _delayReportingConfigured = _requestedDelayReporting;
+        SLOG(@"delay reporting %@", _delayReportingConfigured ? @"configured" : @"not offered by the sink");
         if (_reopening) { [self sendOrFail:HBAVDTPOpen payload:self.acpPayload]; break; }   // stays Suspended
         NSUInteger epoch = _epoch;
         [self setState:HBSessionConfigured error:nil];
@@ -686,6 +697,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     }
     SLOG(@"reconfiguring: rate bit 0x%02x -> 0x%02x", _negotiatedSampleRateBit, sfBit);
     _reconfiguring = YES;
+    _sinkDelayTenthsMs = 0;
     _reopening = NO;
     _rediscovers = 0;
     _sfBit = sfBit;
@@ -709,6 +721,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     HBCodecConfig *target = [codec configWithSampleRateBit:sfBit];
     SLOG(@"switching codec: %@ -> %@ (CLOSE and renegotiate, the link stays)", _codec, target);
     _reconfiguring = YES;
+    _sinkDelayTenthsMs = 0;
     _reopening = YES;
     _rediscovers = 0;
     _sfBit = sfBit;

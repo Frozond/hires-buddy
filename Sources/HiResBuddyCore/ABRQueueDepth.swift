@@ -10,27 +10,42 @@ import Foundation
 /// | `overduePackets`: due over a send tick ago, still queued here    | each one                       |
 /// | `backlogBytes` (SO_NWRITE) in the transport socket               | ÷ 660 B (one 2-DH5 LDAC packet)|
 /// | new `backpressureTicks` since the last sample (EAGAIN/ENOBUFS)   | each tick (one unwritten packet) |
-/// | sink delay report rose to ≥ 20 ms over its lowest this stream     | + 4 (ABR's "dangerous trend")  |
-/// | new `dropEvents` (the pacer dropped a stalled backlog)           | + 10 (above "critical", 6)     |
+/// | sink delay report rose to ≥ 20 ms over its lowest this stream     | + 5 (one step at any quality)  |
+/// | new `dropEvents` (the pacer dropped a stalled backlog)           | + 6 (ABR's "critical")         |
 ///
 /// Overdue packets and the socket backlog are levels (they are the queue); backpressure, delay and drops count only
 /// in the sample where they grew, so a sink that settles at a higher delay does not pin the quality down. The first
 /// sample after `reset()` is a baseline for the counters. Thresholds are ABR's defaults (critical 6, dangerous 4,
-/// hq/sq safety 2).
+/// hq/sq safety 2), and the weights are chosen against them:
+/// - a drop is exactly critical: two steps down at hq/sq, one below, at once. Not more: the sample stays in ABR's
+///   0.5 s history (averaged over 5 samples), and 6 / 5 = 1.2 stays under its 1.5 average limit, so the same drop
+///   does not cost a further step half a second later (10 would: 2.0).
+/// - a delay rise is 5: above "dangerous" (4) and growing, so one step down at any quality (4 would act only at
+///   hq/sq, through their safety margin of 2); 5 / 5 = 1.0 adds no step later either.
+///
+/// The sink sends Delay Reports only if SET_CONFIGURATION enabled Delay Reporting (`HBAVDTPSession.
+/// delayReportingConfigured`): on the XM4, whose LDAC endpoint does not offer it, that input stays at 0.
 struct ABRQueueDepth {
     static let packetBytes = 660
     static let delayRiseMs = 20
-    static let delayRisePackets = 4
-    static let dropPackets = 10
+    static let delayRisePackets = 5
+    static let dropPackets = 6
 
     private var last: LinkSample?
-    /// Lowest delay the sink reported this stream (kept across `reset()`: it is the sink's, not the queue's).
+    /// Lowest delay the sink reported for this stream configuration (kept across `reset()`, a pause: it is the
+    /// sink's, not the queue's; cleared by `resetDelayFloor()` on a rate or codec change).
     private var delayFloorMs: Int?
     /// The last sample showed a new pacer drop.
     private(set) var lastSampleDropped = false
 
     /// Counters start over at the next sample (the stream paused, resumed or restarted its queue).
     mutating func reset() { last = nil }
+
+    /// A new stream configuration (rate reconfigure, codec switch): the sink's delay starts over too.
+    mutating func resetDelayFloor() {
+        last = nil
+        delayFloorMs = nil
+    }
 
     mutating func depth(for s: LinkSample) -> Int {
         var depth = max(0, s.overduePackets) + max(0, s.backlogBytes) / Self.packetBytes

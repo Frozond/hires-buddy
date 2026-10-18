@@ -1,7 +1,7 @@
 #import "BTStream.h"
 
 static const uint8_t kMsgCommand = 0, kMsgAccept = 2;
-static const uint8_t kCatMediaTransport = 1, kCatMediaCodec = 7;
+static const uint8_t kCatMediaTransport = 1, kCatMediaCodec = 7, kCatDelayReporting = 8;
 static const uint8_t kCodecVendor = 0xff;
 static const uint8_t kCodecSBC = 0x00, kCodecAAC = 0x02, kCodecNone = 0xfe;
 static const uint32_t kLDACVendor = 0x0000012d, kAptXHDVendor = 0x000000d7;
@@ -161,6 +161,7 @@ static NSString *HBVendorCodecName(uint32_t vendor, uint16_t codec) {
         const uint8_t *v = b + i + 2;
         if (i + 2 + len > n) return;                     // truncated TLV
         i += 2 + len;
+        if (cat == kCatDelayReporting) { ep.supportsDelayReporting = YES; continue; }   // AVDTP 1.3, LOSC 0
         // value: [mediaType<<4, codecType, codec-specific…]; vendor codecs: [.., 0xff, vendor LE32, codec LE16, caps…]
         if (cat != kCatMediaCodec || len < 2) continue;
         ep.codecType = v[1];
@@ -183,6 +184,11 @@ static NSString *HBVendorCodecName(uint32_t vendor, uint16_t codec) {
 }
 
 + (NSData *)setConfigurationPayloadForSEID:(uint8_t)acp intSEID:(uint8_t)intSeid codec:(HBCodecConfig *)codec {
+    return [self setConfigurationPayloadForSEID:acp intSEID:intSeid codec:codec delayReporting:NO];
+}
+
++ (NSData *)setConfigurationPayloadForSEID:(uint8_t)acp intSEID:(uint8_t)intSeid codec:(HBCodecConfig *)codec
+                            delayReporting:(BOOL)delayReporting {
     NSData *value = codec.mediaCodecValue;
     NSMutableData *d = [NSMutableData data];
     uint8_t head[] = { (uint8_t)(acp << 2), (uint8_t)(intSeid << 2),
@@ -190,12 +196,17 @@ static NSString *HBVendorCodecName(uint32_t vendor, uint16_t codec) {
                        kCatMediaCodec, (uint8_t)value.length };
     [d appendBytes:head length:sizeof head];
     [d appendData:value];
+    if (delayReporting) {
+        uint8_t delay[] = { kCatDelayReporting, 0x00 };
+        [d appendBytes:delay length:sizeof delay];
+    }
     return d;
 }
 
 + (NSData *)reconfigurePayloadForSEID:(uint8_t)acp codec:(HBCodecConfig *)codec {
-    // AVDTP 8.10: ACP SEID, then only application service capabilities (media codec here); media transport is
-    // not reconfigurable and would be rejected (INVALID_CAPABILITIES).
+    // AVDTP 8.10: ACP SEID, then only application service capabilities (media codec here); media transport and
+    // delay reporting are transport-level categories, not reconfigurable, and would be rejected
+    // (INVALID_CAPABILITIES): a delay reporting set up by SET_CONFIGURATION simply stays.
     NSData *value = codec.mediaCodecValue;
     NSMutableData *d = [NSMutableData data];
     uint8_t head[] = { (uint8_t)(acp << 2), kCatMediaCodec, (uint8_t)value.length };
