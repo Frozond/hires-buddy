@@ -18,12 +18,14 @@ final class AutoQualityControllerTests: XCTestCase {
     /// Feeds one sample every 100 ms for `seconds`; returns every switch with its time.
     @discardableResult
     private func feed(_ c: AutoQualityController, for seconds: TimeInterval, backlog: Int, errors: Int = 0,
-                      queued: Double = 0.25) -> [(TimeInterval, LDACQuality)] {
+                      queued: Double = 0.25, drops: Int = 0) -> [(TimeInterval, LDACQuality)] {
         var switches: [(TimeInterval, LDACQuality)] = []
         let end = t + seconds
         while t < end - 1e-9 {
             t += 0.1
-            if let q = c.observe(sample(backlog: backlog, errors: errors, queued: queued, at: t)) { switches.append((t, q)) }
+            if let q = c.observe(sample(backlog: backlog, errors: errors, queued: queued, drops: drops, at: t)) {
+                switches.append((t, q))
+            }
         }
         return switches
     }
@@ -195,5 +197,42 @@ final class AutoQualityControllerTests: XCTestCase {
         c.streamRestarted()
         XCTAssertNil(c.observe(sample(at: 0.1)))
         XCTAssertEqual(c.observe(sample(drops: 1, at: 0.2)), .sq)
+    }
+
+    func testAutoDoesNotStepUpRightAfterADrop() {
+        // at the bottom already: a drop cannot step down, so only the step-up rules are at work
+        let c = controller(start: .mq)
+        feed(c, for: 30, backlog: 0)
+        t += 0.1
+        XCTAssertNil(c.observe(sample(queued: 0, drops: 1, at: t)), "the drop itself is not quiet")
+        XCTAssertTrue(feed(c, for: 70, backlog: 0, queued: 0.1, drops: 1).isEmpty,
+                      "the queue below 50 % of its target after a drop is not quiet, however long")
+        let refilledAt = t + 0.1
+        let up = feed(c, for: 61, backlog: 0, queued: 0.25, drops: 1)
+        XCTAssertEqual(up.map(\.1), [.sq])
+        XCTAssertEqual((up.first?.0 ?? 0) - refilledAt, 60, accuracy: 0.15, "the quiet minute starts when the queue is back")
+
+        // the queue back at once: still nothing is quiet within 3 s of the drop
+        let c2 = controller(start: .mq)
+        feed(c2, for: 30, backlog: 0)
+        t += 0.1
+        let dropAt = t
+        XCTAssertNil(c2.observe(sample(drops: 1, at: t)))
+        let up2 = feed(c2, for: 64, backlog: 0, drops: 1)
+        XCTAssertEqual(up2.map(\.1), [.sq])
+        XCTAssertEqual((up2.first?.0 ?? 0) - dropAt, 63, accuracy: 0.25, "the quiet minute starts 3 s after the drop")
+    }
+
+    func testDropReportedBeforeTheRestartStillCounts() {
+        // the engine reports the drop and re-arms the pre-roll (a restart) before the next link sample: the drop
+        // must still step down, and the empty queue after it must not count as quiet
+        let c = controller()
+        feed(c, for: 30, backlog: 0)
+        c.streamDropped()
+        c.streamRestarted()
+        t += 0.1
+        XCTAssertEqual(c.observe(sample(queued: 0, drops: 1, at: t)), .sq, "a drop steps down even as a baseline sample")
+        XCTAssertTrue(feed(c, for: 70, backlog: 0, queued: 0, drops: 1).isEmpty, "an empty queue after a drop is not quiet")
+        XCTAssertEqual(c.current, .sq)
     }
 }

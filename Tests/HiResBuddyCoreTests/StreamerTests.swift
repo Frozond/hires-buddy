@@ -567,6 +567,111 @@ final class StreamerTests: XCTestCase {
         XCTAssertEqual(streamer.stats.sampleRate, 48000)
     }
 
+    // MARK: - Engine on a fake clock
+
+    func testPrerollRestartsAfterDrop() throws {
+        let rig = try EngineRig(encoder: OneFrameCodec())
+        for _ in 0..<500 { rig.tick() }   // 2 s: the pre-roll, then steady state
+        XCTAssertEqual(rig.engine.queuedSeconds, 0.25, accuracy: 0.02, "steady state: preroll − lead queued")
+
+        // the send timer stalls for 1 s while the source keeps delivering; the next tick finds the sender 1 s late
+        rig.clock.t += 1.0
+        rig.deliverDue()
+        rig.engine.pump()
+        let dropAt = rig.clock.t
+        XCTAssertEqual(rig.stats.dropEvents, 1, "the pacer dropped the backlog")
+        let packetsAtDrop = rig.stats.packets
+
+        var peakBeforeResume = 0.0
+        var resumeAt: Double?
+        for _ in 0..<750 {   // 3 s
+            rig.tick()
+            if resumeAt == nil {
+                if rig.stats.packets == packetsAtDrop {
+                    peakBeforeResume = max(peakBeforeResume, rig.engine.queuedSeconds)
+                } else {
+                    resumeAt = rig.clock.t
+                }
+            }
+        }
+        guard let resumeAt else { return XCTFail("sending never resumed") }
+        XCTAssertGreaterThanOrEqual(resumeAt - dropAt, 0.49, "nothing goes out until the pre-roll has refilled")
+        XCTAssertGreaterThanOrEqual(peakBeforeResume, 0.49, "the queue refills to the 0.5 s pre-roll first")
+        XCTAssertLessThan(peakBeforeResume, 0.52)
+        // the sink's cushion: audio sent since the resume minus the time since
+        let sentSinceDrop = Double(rig.stats.packets - packetsAtDrop) * 128 / 48000
+        XCTAssertEqual(sentSinceDrop - (rig.clock.t - resumeAt), 0.25, accuracy: 0.02, "the sink is 0.25 s ahead again")
+        XCTAssertEqual(rig.engine.queuedSeconds, 0.25, accuracy: 0.02, "and preroll − lead is queued again")
+        XCTAssertEqual(rig.stats.dropEvents, 1)
+
+        let discarded = rig.stats.discardedFrames
+        XCTAssertGreaterThan(discarded, Int(0.9 * 48000), "the dropped second is counted")
+        let packets = rig.finish()
+        let seqs = packets.map { UInt16($0[2]) << 8 | UInt16($0[3]) }
+        let gap = seqs.indices.first { seqs[$0] != UInt16(truncatingIfNeeded: $0) }
+        XCTAssertNil(gap, "the RTP sequence continues across the drop (\(gap.map { "packet \($0): seq \(seqs[$0])" } ?? ""))")
+        // timestamps follow the frames, except one jump by exactly the discarded audio
+        let stamps = packets.map { $0[4..<8].reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
+        let jumps = stamps.indices.dropFirst().filter { stamps[$0] != stamps[$0 - 1] &+ 128 }
+        XCTAssertEqual(jumps.count, 1)
+        if let j = jumps.first {
+            XCTAssertEqual(Int(stamps[j] &- stamps[j - 1]) - 128, discarded, "the timestamp skips the discarded audio")
+        }
+    }
+
+    func testAutoStepsDownOnADropDespiteThePrerollRestart() throws {
+        // the re-armed pre-roll restarts Auto's runs before the next link sample: the drop must still count
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.engine.setMode(.auto)
+        for _ in 0..<1000 { rig.tick() }   // 4 s
+        XCTAssertEqual(rig.engine.autoCurrent, .hq)
+        rig.clock.t += 1.0
+        rig.deliverDue()
+        rig.engine.pump()
+        for _ in 0..<250 { rig.tick() }   // 1 s
+        XCTAssertEqual(rig.stats.dropEvents, 1)
+        XCTAssertEqual(rig.engine.autoCurrent, .sq, "the drop stepped down")
+        XCTAssertEqual(rig.engine.currentQuality, .sq)
+        _ = rig.finish()
+    }
+
+    func testLDACPacketsStayWellFormedAcrossQualitySwitches() throws {
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        let cycle: [LDACQuality] = [.hq, .sq, .mq]   // 990 → 660 → 330 → 990 → …
+        for i in 0..<1000 {   // 4 s; a switch every 10 ticks (≈ 15 blocks)
+            if i % 10 == 0 { rig.engine.setQuality(cycle[(i / 10) % cycle.count]) }
+            rig.tick()
+        }
+        let packets = rig.finish()
+        XCTAssertGreaterThan(packets.count, 300)
+        var rateField: UInt8?
+        for (i, p) in packets.enumerated() {
+            guard p.count > 13 else { return XCTFail("packet \(i): \(p.count) bytes") }
+            let payload = Array(p[13...])
+            let headerFrames = Int(p[12] & 0x0f)
+            XCTAssertEqual(p[12] & 0xf0, 0, "packet \(i): media header has only the frame count")
+            XCTAssertLessThanOrEqual(payload.count, 661, "packet \(i): payload over 2-DH5")
+            var offset = 0, frames = 0
+            while offset < payload.count {
+                guard offset + 3 <= payload.count else { return XCTFail("packet \(i): truncated frame header") }
+                guard payload[offset] == 0xAA else { return XCTFail("packet \(i) frame \(frames): no sync byte") }
+                let rate = payload[offset + 1] >> 5
+                if rateField == nil { rateField = rate }
+                XCTAssertEqual(rate, rateField, "packet \(i) frame \(frames): sampling rate field")
+                XCTAssertEqual((payload[offset + 1] >> 3) & 0x03, 2, "packet \(i) frame \(frames): stereo")
+                let frameLength = (Int(payload[offset + 1] & 0x07) << 6 | Int(payload[offset + 2] >> 2)) + 1
+                offset += 3 + frameLength
+                frames += 1
+            }
+            XCTAssertEqual(offset, payload.count, "packet \(i): frames fill the payload exactly")
+            XCTAssertEqual(frames, headerFrames, "packet \(i): media header frame count")
+            XCTAssertTrue((1...15).contains(frames), "packet \(i): \(frames) frames")
+        }
+        let seqs = packets.map { UInt16($0[2]) << 8 | UInt16($0[3]) }
+        XCTAssertEqual(seqs, (0..<seqs.count).map { UInt16($0) })
+        assertTimestampsFollowFrames(packets)
+    }
+
     private func peakSeenByEncoder(gain: Float) throws -> Float {
         let h = try Harness()
         let spy = SpyEncoder()
@@ -749,6 +854,89 @@ private final class PacketReader: @unchecked Sendable {
         }
         return lock.withLock { packets }
     }
+}
+
+private final class EngineClock: @unchecked Sendable {
+    var t = 100.0
+}
+
+/// A `StreamEngine` on a fake clock, no timers: each `tick()` advances the clock 4 ms, has a real-time source deliver
+/// what is due (1 kHz sine, 48 kHz stereo) into the engine's input, and pumps once. The transport is a socketpair
+/// read by a `PacketReader`.
+@MainActor
+private final class EngineRig {
+    let clock = EngineClock()
+    let engine: StreamEngine
+    private let reader: PacketReader
+    private let fd: Int32
+    private let start: Double
+    private var delivered = 0
+
+    init(encoder: any AudioCodec, linkSampler: LinkSamplerFactory? = nil) throws {
+        var sv: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &sv) == 0 else { throw POSIXError(.EIO) }
+        var size: Int32 = 4 << 20
+        setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+        fd = sv[0]
+        reader = PacketReader(fd: sv[1])
+        let clock = clock
+        start = clock.t
+        engine = StreamEngine(encoder: encoder, quality: .hq, sampleRate: 48000,
+                              makeLinkSampler: linkSampler ?? { _ in { c in
+                                  LinkSample(backlogBytes: 0, writeErrors: c.writeErrors,
+                                             backpressureTicks: c.backpressureTicks, queuedSeconds: c.queuedSeconds,
+                                             dropEvents: c.dropEvents, at: clock.t)
+                              } },
+                              now: { clock.t })
+        engine.start(fd: fd, timers: false)
+    }
+
+    var stats: StreamStats { engine.snapshot(at: clock.t) }
+
+    /// The source hands over everything due by now, without a pump.
+    func deliverDue() {
+        let due = Int((clock.t - start) * 48000)
+        guard due > delivered else { return }
+        var block = [Float](repeating: 0, count: (due - delivered) * 2)
+        for i in 0..<(due - delivered) {
+            let v = Float(0.5 * sin(2 * Double.pi * 1000 * Double(delivered + i) / 48000))
+            block[2 * i] = v
+            block[2 * i + 1] = v
+        }
+        delivered = due
+        block.withUnsafeBufferPointer { engine.input.write($0) }
+    }
+
+    /// One 4 ms send tick; every 25th also samples the link (100 ms).
+    func tick() {
+        clock.t += 0.004
+        deliverDue()
+        engine.pump()
+        ticks += 1
+        if ticks % 25 == 0 { engine.checkLink() }
+    }
+
+    private var ticks = 0
+
+    func finish() -> [[UInt8]] {
+        engine.stop()
+        let packets = reader.finish()
+        close(fd)
+        return packets
+    }
+}
+
+/// LDAC-shaped: one 128-sample frame per block, 100 bytes, behind a media payload header.
+private final class OneFrameCodec: AudioCodec, @unchecked Sendable {
+    let kind = CodecKind.ldac
+    let samplesPerFrame = 128
+    let nominalBitrateKbps = 990
+
+    func encode(_ pcm: UnsafeBufferPointer<Float>) throws -> EncodedPacket? {
+        EncodedPacket(frames: 1, bytes: [UInt8](repeating: 0x11, count: 100))
+    }
+
+    func flush() throws -> EncodedPacket? { nil }
 }
 
 /// 1 kHz stereo sine at amplitude 0.5: `preroll` seconds at once, then wall-clock pace, `seconds` in total.

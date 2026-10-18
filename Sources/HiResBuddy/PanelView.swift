@@ -162,7 +162,7 @@ struct PanelView: View {
             let kbps = s.codec == .aptxHD ? s.nominalBitrateKbps : s.bitrateKbps
             Text("\(s.codecName) · \(Self.khz(s.sampleRate)) kHz · \(kbps) kbps").font(.callout.monospacedDigit())
             Group {
-                Text("Пакеты: \(s.packets)   Провалы: \(s.dropEvents)")
+                Text("Пакеты: \(s.packets)   Провалы: \(s.dropEvents)   Выброшено: \(String(format: "%.1f", s.discardedSeconds)) с")
                 Text("Аптайм: \(Self.uptime(s.uptime))   Буфер: \(String(format: "%.2f", s.bufferSeconds)) с")
             }
             .font(.caption.monospacedDigit())

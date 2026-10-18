@@ -17,9 +17,11 @@ public struct StreamStats: Sendable {
     public var backpressureTicks: Int
     /// Source blocks dropped because the input ring was full (the source delivered faster than it is drained).
     public var inputOverflows: Int
-    /// PCM frames (per channel) thrown away: drained unencoded while suspended, or trimmed from the head of the
-    /// send queue by its cap.
+    /// PCM frames (per channel) thrown away: drained unencoded while suspended, trimmed from the head of the send
+    /// queue by its cap, or the queue dropped by the pacer (the sender stalled), on resume, or by a rate/codec switch.
     public var discardedFrames: Int
+    /// The same audio in seconds (each discard at the rate it was captured at).
+    public var discardedSeconds: Double = 0
     /// The codec being streamed.
     public var codec: CodecKind = .ldac
     /// For the status line: «LDAC», «aptX HD».
@@ -386,8 +388,9 @@ struct LinkCounters {
 /// Makes the link sampler for a transport fd; the sampler is called on the stream queue.
 typealias LinkSamplerFactory = @Sendable (Int32) -> (LinkCounters) -> LinkSample
 
-/// Everything below runs on `queue` only (state is not locked).
-private final class StreamEngine: @unchecked Sendable {
+/// Everything below runs on `queue` only (state is not locked). Internal for tests, which drive it on a fake clock
+/// (`now`, `start(fd:timers: false)`, `pump()`, `checkLink()`).
+final class StreamEngine: @unchecked Sendable {
     let queue = DispatchQueue(label: "hiresbuddy.stream", qos: .userInteractive)
     var gain: Float = 1
     var onStats: (@Sendable (StreamStats) -> Void)?
@@ -444,10 +447,13 @@ private final class StreamEngine: @unchecked Sendable {
     private var loggedWriteError = false
     private var loggedEncodeError = false
     private var discardedFrames = 0
+    private var discardedSeconds = 0.0
     private var failingSince: Double?   // first of the current run of failed writes
     private var windowBytes = 0
     private var windowStart = 0.0
     private let makeLinkSampler: LinkSamplerFactory
+    /// The engine's clock (seconds): pacing, warm-ups, stats.
+    private let now: @Sendable () -> Double
     private var sampleLink: ((LinkCounters) -> LinkSample)?
     private var linkTimer: DispatchSourceTimer?
     private var lastBacklog = 0
@@ -455,12 +461,14 @@ private final class StreamEngine: @unchecked Sendable {
     private var autoQuality: AutoQualityController?
     private static let linkSampleInterval = DispatchTimeInterval.milliseconds(100)
 
-    init(encoder: any AudioCodec, quality: LDACQuality, sampleRate: Int, makeLinkSampler: LinkSamplerFactory? = nil) {
+    init(encoder: any AudioCodec, quality: LDACQuality, sampleRate: Int, makeLinkSampler: LinkSamplerFactory? = nil,
+         now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }) {
         self.encoder = encoder
         storedQuality = (encoder as? QualityAdjustable)?.quality ?? quality
         self.sampleRate = sampleRate
+        self.now = now
         self.makeLinkSampler = makeLinkSampler ?? { fd in
-            let monitor = LinkBacklogMonitor(fd: fd, now: { ProcessInfo.processInfo.systemUptime })
+            let monitor = LinkBacklogMonitor(fd: fd, now: now)
             return { c in
                 monitor.sample(writeErrors: c.writeErrors, backpressureTicks: c.backpressureTicks,
                                queuedSeconds: c.queuedSeconds, dropEvents: c.dropEvents)
@@ -468,14 +476,14 @@ private final class StreamEngine: @unchecked Sendable {
         }
         // Transmission starts 2×lead after the first packet: lead goes out at once (the sink's cushion), and lead
         // stays queued here so that source/scheduling jitter below that is absorbed instead of reaching the sink.
-        pacer = Self.makePacer(sampleRate: sampleRate, samplesPerFrame: encoder.samplesPerFrame)
+        pacer = Self.makePacer(sampleRate: sampleRate, samplesPerFrame: encoder.samplesPerFrame, now: now)
         scratch = [Float](repeating: 0, count: Self.blockSamples)
         drainBuffer = [Float](repeating: 0, count: Self.drainSamples)
     }
 
-    private static func makePacer(sampleRate: Int, samplesPerFrame: Int) -> StreamPacer {
+    private static func makePacer(sampleRate: Int, samplesPerFrame: Int, now: @escaping () -> Double) -> StreamPacer {
         StreamPacer(sampleRate: sampleRate, samplesPerFrame: samplesPerFrame, leadSeconds: leadSeconds,
-                    prerollSeconds: prerollSeconds, now: { ProcessInfo.processInfo.systemUptime })
+                    prerollSeconds: prerollSeconds, now: now)
     }
 
     var currentQuality: LDACQuality { (encoder as? QualityAdjustable)?.quality ?? storedQuality }
@@ -485,7 +493,7 @@ private final class StreamEngine: @unchecked Sendable {
     /// Test seam: a write-error sample pair, so Auto steps down one level.
     func forceAutoStepDown() {
         guard let auto = autoQuality else { return }
-        let t = ProcessInfo.processInfo.systemUptime
+        let t = now()
         _ = auto.observe(LinkSample(backlogBytes: 0, writeErrors: 0, backpressureTicks: 0, queuedSeconds: 0,
                                     dropEvents: 0, at: t))
         if let q = auto.observe(LinkSample(backlogBytes: 0, writeErrors: 1, backpressureTicks: 0, queuedSeconds: 0,
@@ -500,6 +508,9 @@ private final class StreamEngine: @unchecked Sendable {
     /// LDAC (from the new encoder's hq) and stops under aptX HD.
     func switchEncoder(_ encoder: any AudioCodec, sampleRate: Int) {
         setPaused(true)
+        discardQueue()   // never sent (old encoder): counted, and the sink sees the sequence continue
+        discard(pcmFrames: pending.count / 2)
+        pending.removeAll(keepingCapacity: true)
         let sameCodec = encoder.kind == self.encoder.kind
         // The encoder was made on the main queue from a snapshot of the quality; Auto may have stepped since.
         let wanted = autoQuality?.current ?? currentQuality
@@ -512,11 +523,7 @@ private final class StreamEngine: @unchecked Sendable {
         }
         self.sampleRate = sampleRate
         earlierDropEvents += pacer.dropEvents
-        pacer = Self.makePacer(sampleRate: sampleRate, samplesPerFrame: encoder.samplesPerFrame)
-        packetizer.unsend(queued.count)   // never sent: the sink sees the sequence continue
-        queued.removeAll()
-        queuedFrames = 0
-        pending.removeAll(keepingCapacity: true)
+        pacer = Self.makePacer(sampleRate: sampleRate, samplesPerFrame: encoder.samplesPerFrame, now: now)
         pacerStarted = false
     }
 
@@ -541,14 +548,16 @@ private final class StreamEngine: @unchecked Sendable {
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
     }
 
-    func start(fd: Int32) {
+    /// `timers: false` (tests): nothing runs by itself; the caller drives `pump()` and `checkLink()`.
+    func start(fd: Int32, timers: Bool = true) {
         prepare(fd)
         isRunning = true
-        startTime = ProcessInfo.processInfo.systemUptime
+        startTime = now()
         windowStart = startTime
+        sampleLink = makeLinkSampler(fd)
+        guard timers else { return }
         sendTimer = makeTimer(every: .milliseconds(4)) { $0.pump() }
         statsTimer = makeTimer(every: .seconds(1), firstAfter: .seconds(1)) { $0.reportStats() }
-        sampleLink = makeLinkSampler(fd)
         linkTimer = makeTimer(every: Self.linkSampleInterval, firstAfter: Self.linkSampleInterval) { $0.checkLink() }
     }
 
@@ -572,8 +581,8 @@ private final class StreamEngine: @unchecked Sendable {
         guard p != paused else { return }
         paused = p
         if !p {
-            queued.removeAll()
-            queuedFrames = 0
+            discardQueue()
+            discard(pcmFrames: pending.count / 2)
             pending.removeAll(keepingCapacity: true)
             pacerStarted = false
             autoQuality?.streamRestarted()   // the pause was neither quiet nor congestion (again at the next send)
@@ -588,7 +597,7 @@ private final class StreamEngine: @unchecked Sendable {
         case .auto:
             guard let adjustable = encoder as? QualityAdjustable else { autoQuality = nil; return }
             if autoQuality == nil {
-                autoQuality = AutoQualityController(now: { ProcessInfo.processInfo.systemUptime },
+                autoQuality = AutoQualityController(now: now,
                                                     start: adjustable.quality,
                                                     queueTarget: Self.prerollSeconds - Self.leadSeconds)
                 if pacerStarted { autoQuality?.streamRestarted() }
@@ -603,14 +612,13 @@ private final class StreamEngine: @unchecked Sendable {
 
     /// Every 100 ms while sending: samples the link and, under `.auto`, lets the controller switch the quality.
     /// Not while suspended or before the first send (nothing is written then, so the link says nothing).
-    private func checkLink() {
+    func checkLink() {
         guard isRunning, !paused, pacerStarted, let sampleLink else { return }
-        let queuedSeconds = Double(queuedFrames * encoder.samplesPerFrame) / Double(sampleRate)
         let s = sampleLink(LinkCounters(writeErrors: writeErrors, backpressureTicks: backpressureTicks,
                                         queuedSeconds: queuedSeconds, dropEvents: dropEvents))
         lastBacklog = s.backlogBytes
         guard let auto = autoQuality, let q = auto.observe(s) else { return }
-        log.info("auto quality: \(String(describing: self.currentQuality), privacy: .public) → \(String(describing: q), privacy: .public) (backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), write errors \(self.writeErrors), queued \(queuedSeconds, format: .fixed(precision: 2)) s)")
+        log.info("auto quality: \(String(describing: self.currentQuality), privacy: .public) → \(String(describing: q), privacy: .public) (backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), write errors \(self.writeErrors), queued \(s.queuedSeconds, format: .fixed(precision: 2)) s)")
         setQuality(q)
     }
 
@@ -648,14 +656,41 @@ private final class StreamEngine: @unchecked Sendable {
         trimQueue()
     }
 
-    /// Drops the oldest packets while more than maxQueuedSeconds of audio is queued.
+    /// Drops the oldest packets while more than maxQueuedSeconds of audio is queued. The packets still queued take
+    /// over the dropped ones' sequence numbers (the sink sees the sequence continue); timestamps are kept.
     private func trimQueue() {
         let maxFrames = Int(Self.maxQueuedSeconds * Double(sampleRate)) / encoder.samplesPerFrame
+        var dropped = 0
         while queuedFrames > maxFrames, let first = queued.first {
             queued.removeFirst()
             queuedFrames -= first.frames
-            discardedFrames += first.frames * encoder.samplesPerFrame
+            discard(pcmFrames: first.frames * encoder.samplesPerFrame)
+            dropped += 1
         }
+        guard dropped > 0 else { return }
+        let shift = UInt16(truncatingIfNeeded: dropped)
+        for i in queued.indices {
+            let seq = (UInt16(queued[i].rtp[2]) << 8 | UInt16(queued[i].rtp[3])) &- shift
+            queued[i].rtp[2] = UInt8(seq >> 8)
+            queued[i].rtp[3] = UInt8(seq & 0xff)
+        }
+        packetizer.unsend(dropped)
+    }
+
+    /// Throws away everything queued (never sent). Their sequence numbers are taken back, so the sink sees the
+    /// sequence continue; their timestamps are not: the RTP clock keeps running over the discarded audio, so the
+    /// next packet's timestamp is ahead by exactly what was discarded and the sink's clock stays monotonic.
+    private func discardQueue() {
+        discard(pcmFrames: queuedFrames * encoder.samplesPerFrame)
+        packetizer.unsend(queued.count)
+        queued.removeAll()
+        queuedFrames = 0
+    }
+
+    /// Counts audio thrown away, in PCM frames per channel at the current rate.
+    private func discard(pcmFrames: Int) {
+        discardedFrames += pcmFrames
+        discardedSeconds += Double(pcmFrames) / Double(sampleRate)
     }
 
     /// Moves everything the source has delivered so far into the encoder; while paused it is discarded unencoded.
@@ -664,14 +699,14 @@ private final class StreamEngine: @unchecked Sendable {
             let n = drainBuffer.withUnsafeMutableBufferPointer { input.read(into: $0) }
             if n == 0 { return }
             if paused {
-                discardedFrames += n / 2
+                discard(pcmFrames: n / 2)
                 continue
             }
             drainBuffer.withUnsafeBufferPointer { ingest(UnsafeBufferPointer(rebasing: $0[0..<n])) }
         }
     }
 
-    private func pump() {
+    func pump() {
         guard isRunning else { return }
         drainInput()
         guard !paused, fd >= 0 else { return }
@@ -685,9 +720,13 @@ private final class StreamEngine: @unchecked Sendable {
             let drops = pacer.dropEvents
             let due = pacer.shouldSend(framesAlreadySent: framesSent - framesAtPacerStart)
             if pacer.dropEvents != drops {
-                // the sender stalled: drop the backlog instead of bursting it (latency must not accumulate)
-                queued.removeAll()
-                queuedFrames = 0
+                // The sender stalled: drop the backlog instead of bursting it (latency must not accumulate), and
+                // re-arm the pre-roll. Without it sending would go on in real time with nothing queued and no lead
+                // at the sink, so every later hiccup would be heard; this way the sink gets one ~0.5 s gap and
+                // then its cushion back. Auto sees the drop and the refill (not quiet; warm-up at the restart).
+                discardQueue()
+                pacerStarted = false
+                autoQuality?.streamDropped()
                 return
             }
             guard due else { return }
@@ -707,12 +746,12 @@ private final class StreamEngine: @unchecked Sendable {
                     log.error("transport write \(written)/\(next.rtp.count) bytes, errno \(err)")
                     loggedWriteError = true
                 }
-                let now = ProcessInfo.processInfo.systemUptime
-                if failingSince == nil { failingSince = now }
+                let t = now()
+                if failingSince == nil { failingSince = t }
                 if Self.deadTransportErrors.contains(err) {
                     return transportDied("transport write failed: \(String(cString: strerror(err))) (errno \(err))")
                 }
-                if let since = failingSince, now - since >= Self.deadAfterFailingFor {
+                if let since = failingSince, t - since >= Self.deadAfterFailingFor {
                     return transportDied("transport writes failing for \(Self.deadAfterFailingFor) s (errno \(err))")
                 }
             }
@@ -728,28 +767,37 @@ private final class StreamEngine: @unchecked Sendable {
         onTransportDead?(why)
     }
 
+    /// Audio encoded and waiting to be sent, in seconds.
+    var queuedSeconds: Double { Double(queuedFrames * encoder.samplesPerFrame) / Double(sampleRate) }
+
     private func reportStats() {
-        let now = ProcessInfo.processInfo.systemUptime
+        let t = now()
+        let s = snapshot(at: t)
+        windowBytes = 0
+        windowStart = t
+        onStats?(s)
+    }
+
+    /// The stats as of `now` (the bitrate over the window since the last report).
+    func snapshot(at now: Double) -> StreamStats {
         let elapsed = max(now - windowStart, 0.001)
-        let s = StreamStats(
+        return StreamStats(
             packets: packets,
             dropEvents: dropEvents,
             bitrateKbps: Int((Double(windowBytes) * 8 / 1000 / elapsed).rounded()),
             sampleRate: sampleRate,
             quality: currentQuality,
             uptime: now - startTime,
-            bufferSeconds: Double(queuedFrames * encoder.samplesPerFrame) / Double(sampleRate),
+            bufferSeconds: queuedSeconds,
             writeErrors: writeErrors,
             backpressureTicks: backpressureTicks,
             inputOverflows: input.overflows,
             discardedFrames: discardedFrames,
+            discardedSeconds: discardedSeconds,
             codec: encoder.kind,
             nominalBitrateKbps: encoder.nominalBitrateKbps,
             autoQuality: autoQuality != nil,
             backlogBytes: lastBacklog)
-        windowBytes = 0
-        windowStart = now
-        onStats?(s)
     }
 
     private func makeTimer(every interval: DispatchTimeInterval, firstAfter delay: DispatchTimeInterval = .never,

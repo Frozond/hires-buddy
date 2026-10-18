@@ -24,6 +24,9 @@ public enum QualityMode: Equatable, Hashable, Codable, Sendable {
 ///
 /// Up one step after 60 s in a row of quiet samples (backlog under 4 096 bytes, no new backpressure, drops or write
 /// errors, queue under its threshold); at most one step up per 60 s, and none within 20 s of a step down.
+/// After a drop (`dropEvents` grew, or `streamDropped()`) no sample is quiet for 3 s, nor while the queue is still
+/// below 50 % of `queueTarget` (the sender discarded its queue and is refilling it): an empty queue after a drop is
+/// not a healthy link.
 ///
 /// Samples more than 0.5 s apart (the stream was suspended, or the queue stalled) restart every run: a pause is
 /// neither quiet nor congestion. Feed it the samples of one stream in time order (`LinkSample.at` on the clock of
@@ -43,6 +46,8 @@ public final class AutoQualityController {
     /// Defence in depth: a step up already needs a quiet minute that a step down restarts, so this never binds
     /// today; it keeps the "no step up within 20 s of a step down" rule if the quiet rule is ever shortened.
     static let holdAfterDown: TimeInterval = 20
+    static let notQuietAfterDrop: TimeInterval = 3
+    static let refilledFraction = 0.5
 
     public private(set) var current: LDACQuality
 
@@ -62,6 +67,11 @@ public final class AutoQualityController {
     private var warmUntil = -TimeInterval.infinity
     private var lastDownAt = -TimeInterval.infinity
     private var lastUpAt = -TimeInterval.infinity
+    private var lastDropAt = -TimeInterval.infinity
+    /// Set by a drop, cleared by the first later sample with the queue at ≥ 50 % of `queueTarget`.
+    private var refillingAfterDrop = false
+    /// `streamDropped()` was called: the next sample counts as a drop.
+    private var dropReported = false
 
     /// `queueTarget`: the sender's steady-state queue in seconds (its pre-roll minus what goes out at once).
     public init(now: @escaping () -> TimeInterval, start: LDACQuality = .hq, queueTarget: TimeInterval = 0.25) {
@@ -77,12 +87,28 @@ public final class AutoQualityController {
         warmUntil = now() + Self.warmUp
     }
 
+    /// The sender dropped its backlog (a pacer drop: it stalled more than 2×lead). Counts as a drop at the next
+    /// sample even when `streamRestarted()` (the pre-roll re-armed after the drop) makes that sample a baseline.
+    public func streamDropped() {
+        dropReported = true
+        lastDropAt = now()
+        refillingAfterDrop = true
+    }
+
     /// Returns the new quality if it should change, nil to keep `current`.
     public func observe(_ s: LinkSample) -> LDACQuality? {
         if let last, s.at - last.at > Self.maxSampleGap { resetRuns() }
         // Counters are cumulative: the first sample of a run is only a baseline (e.g. auto switched on mid-stream).
         let errorsRose = last.map { s.writeErrors > $0.writeErrors } ?? false
-        let dropsRose = last.map { s.dropEvents > $0.dropEvents } ?? false
+        let dropsRose = (last.map { s.dropEvents > $0.dropEvents } ?? false) || dropReported
+        dropReported = false
+        if dropsRose {
+            lastDropAt = s.at
+            refillingAfterDrop = true
+        } else if s.queuedSeconds >= queueTarget * Self.refilledFraction {
+            refillingAfterDrop = false
+        }
+        let afterDrop = s.at - lastDropAt < Self.notQuietAfterDrop || refillingAfterDrop
         let backpressureRose = last.map { s.backpressureTicks > $0.backpressureTicks } ?? false
         last = s
 
@@ -114,6 +140,7 @@ public final class AutoQualityController {
         }
 
         let quiet = s.backlogBytes < Self.quietBacklogBytes && !backpressureRose && !dropsRose && !queueHigh
+            && !afterDrop
         guard quiet else {
             quietSince = nil
             return nil
