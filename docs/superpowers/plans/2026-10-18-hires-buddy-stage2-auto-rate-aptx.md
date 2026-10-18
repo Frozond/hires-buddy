@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Тумблер «Hi-Res» работает с любым поддерживаемым кодеком (LDAC, aptX HD), по умолчанию выбирает подключённые наушники, держит качество LDAC автоматически по состоянию линка, следует за частотой источника без потери потока там, где это возможно, и переживает срыв переговоров без 80-секундных пауз.
+**Goal (обновлено 18.10 по предложениям «как сделал бы профи»: Sony ABR, HCI-измерения, фаззинг, независимая верификация):** Тумблер «Hi-Res» работает с любым поддерживаемым кодеком (LDAC, aptX HD), по умолчанию выбирает подключённые наушники, держит качество LDAC автоматически по состоянию линка, следует за частотой источника без потери потока там, где это возможно, и переживает срыв переговоров без 80-секундных пауз.
 
 **Architecture:** Кодек становится абстракцией (`AudioCodec`) над `LDACEncoder` и новым `AptXHDEncoder` (порт FFmpeg `aptx.c`); `HBAVDTPSession` принимает описание кодека для SET_CONFIGURATION вместо захардкоженного LDAC и умеет RECONFIGURE/SUSPEND. Сигнал качества линка — `SO_NWRITE` транспортного сокета (байты, не ушедшие в bluetoothd) + ошибки записи; `AutoQualityController` переключает EQMID. Частота: слушатель nominal rate на «HiRes Buddy» → реконфигурация потока. UI: «Hi-Res», кодек в статусе, выбор кодека при наличии двух.
 
@@ -207,6 +207,44 @@ public final class AptXHDEncoder: AudioCodec {
 - [ ] **Step 1: Тесты** — `testSystemOutputChangeDuringStreamIsReapplied` (список изменился → через 0.5 с default стал speakers → контроллер вернул HiRes Buddy), `testManualOutputChangeDuringStreamIsSurfaced` (default сменился без изменения списка → `outputDiverted == "MacBook Pro Speakers"`, автоматически не возвращается; `reapplyOutput()` возвращает).
 - [ ] **Step 2: FAIL → реализовать → PASS.**
 - [ ] **Step 3: Commit** `feat: watch the default output while streaming`.
+
+### Task 9: Авто-битрейт LDAC через Sony ABR (libldac/abr)
+
+**Files:**
+- Modify: `Sources/CLDAC` (симлинк `third_party/libldac/abr/src/ldacBT_abr.c`, include-path `abr/inc`), `Sources/LDACEncoder/LDACEncoder.swift` (класс `LDACABR`), `Sources/HiResBuddyCore/Streamer.swift`
+- Test: `Tests/LDACEncoderTests/LDACABRTests.swift`, `Tests/HiResBuddyCoreTests/StreamerTests.swift`
+
+**Interfaces:**
+- `public final class LDACABR { init(encoder: LDACEncoder, intervalMs: Int = 100) throws; func process(txQueueDepth: Int, enabled: Bool) -> LDACQuality? /* ldac_ABR_Proc; возвращает новый EQMID, если ABR его сменил */; func setThresholds(critical: Int, dangerous: Int, safe: Int) }` — обёртка над `ldac_ABR_get_handle/Init/Proc/set_thresholds/free_handle`.
+- `Streamer` в режиме `.auto` при LDAC вызывает `abr.process(txQueueDepth:)` раз в 100 мс на stream-очереди; `txQueueDepth` = число пакетов в нашей очереди отправки + оценка непереданных по backpressure (EAGAIN) — та же величина, что Android отдаёт из TX-очереди A2DP. Самописный `AutoQualityController` остаётся запасным (`qualityMode = .auto` при отсутствии ABR) и источником `LinkSample`.
+- Мотивация: это официальный адаптивный алгоритм Sony, тот же, что в Android (`a2dp_vendor_ldac_encoder.cc`), с проверенными порогами; наш контроллер — догадка.
+
+- [ ] **Step 1: Тесты** — `testABRStepsDownWhenQueueDeep` (depth 10 в течение интервала → EQMID вырос), `testABRRecoversWhenQueueEmpty`, Streamer: `testAutoUsesABRForLDAC` (инжекция depth через фейковый sampler).
+- [ ] **Step 2: FAIL → реализовать → PASS.** **Step 3: Commit** `feat: Sony LDAC ABR drives Auto quality`.
+
+### Task 10: Измерения вместо ощущений — HCI-дамп и метрики
+
+**Files:**
+- Create: `scripts/hci-capture.sh` (включает debug-логирование `com.apple.bluetooth` через `log config`, пишет `log stream --predicate 'subsystem == "com.apple.bluetooth"'` в файл; если установлен PacketLogger из Additional Tools for Xcode — использует его `.pklg`), `scripts/hci-report.py` (парсит лог/pklg → ретрансмиссии, типы пакетов, sniff-переходы, моменты `AVDTP_Connect`/`DISCOVER` bluetoothd, разрывы ACL; при pklg — через `tshark -r … -Y 'avdtp||btl2cap'`), `docs/measurements/README.md`
+- Modify: README (раздел «Как снять дамп для баг-репорта»)
+
+- [ ] **Step 1:** Скрипты + отчёт по уже записанным логам (`/tmp/bt*.log` этой сессии как фикстуры в `Tests/Fixtures/hci/`), тест парсера `testHciReportFindsAvdtpRetry`.
+- [ ] **Step 2 (с пользователем):** прогон на XM4 на 990 при помехах и на 660: отчёт `docs/measurements/2026-10-xx-xm4.md` — где именно теряется (ретрансмиссии vs наша очередь), и совпадает ли «глюк на 10–20 с» с `AVDTP_Connect` bluetoothd.
+- [ ] **Step 3: Commit** `tooling: HCI capture and report`.
+
+### Task 11: Фаззинг и санитайзеры для кода, принимающего чужие байты
+
+**Files:**
+- Create: `Tests/Fuzz/` — libFuzzer-таргеты (`swift build -Xswiftc -sanitize=fuzzer` для Swift-парсера `CodecCapabilities`/`HBAVDTP` через C-шим, и `clang -fsanitize=fuzzer,address` для `aptx_hd_encode_block` и `HBAVDTP parseCapabilities`), `scripts/fuzz.sh` (запуск 60 с на таргет), `scripts/test-sanitized.sh` (`swift test -Xswiftc -sanitize=thread` и `address`)
+- [ ] **Step 1:** таргеты + 60-секундный прогон каждого; найденные падения → регрессионные тесты с минимизированным входом.
+- [ ] **Step 2:** TSan-прогон всего пакета; гонки → исправления.
+- [ ] **Step 3: Commit** `test: fuzz targets and sanitizer runs`.
+
+### Task 12: Независимая проверка результата
+
+- [ ] Сверить активный кодек/частоту с тем, что показывает **Sony Sound Connect** (XM4) и **Huawei AI Life** (FreeBuds) во время нашего потока — записать в `docs/measurements/`.
+- [ ] Из HCI-дампа (Task 10) извлечь байты SET_CONFIGURATION и сравнить с эталоном Android (`a2dp_vendor_ldac.cc` / `a2dp_vendor_aptx_hd.cc`).
+- [ ] Спектрограмма записи с наушника при 96 кГц LDAC (`sox … spectrogram`), если есть измерительный микрофон, иначе отметить как не сделано.
 
 ---
 
