@@ -35,6 +35,8 @@ private final class FakeDirectory: AudioDeviceDirectory {
     func outputDevices() -> [AudioDeviceInfo] { devices }
     func currentDefaultOutput() -> AudioDeviceID { defaultOutput }
     func setDefaultOutput(_ id: AudioDeviceID) throws { defaultOutput = id }
+    func startWatching(defaultOutputChanged: @escaping () -> Void, devicesChanged: @escaping () -> Void) {}
+    func stopWatching() {}
 }
 
 private let speakers = AudioDeviceInfo(id: 1, uid: "BuiltInSpeakerDevice", name: "MacBook Pro Speakers", isBuiltIn: true)

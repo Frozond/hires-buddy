@@ -17,6 +17,7 @@ struct PanelView: View {
             Toggle("Hi-Res", isOn: Binding(get: { isOn }, set: { controller.setEnabled($0) }))
                 .toggleStyle(.switch)
                 .disabled(isBusy || (!isOn && !controller.canEnable))
+            if controller.phase == .streaming, let device = controller.outputDiverted { divertedNotice(device) }
             if !isOn && !isBusy && !controller.canEnable { hint }
             if !isOn && !isBusy, let selected = controller.selected, selected.isConnected { codecHint(selected) }
             if controller.showsCodecPicker { codecPicker }
@@ -55,6 +56,15 @@ struct PanelView: View {
         case .streaming: return .green
         case .error: return .red
         default: return .secondary
+        }
+    }
+
+    /// The default output left HiRes Buddy during the stream: the music plays on `device`, not the headphones.
+    private func divertedNotice(_ device: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Вывод переключён на \(device)").font(.caption).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Вернуть в Hi-Res") { controller.reapplyOutput() }
         }
     }
 

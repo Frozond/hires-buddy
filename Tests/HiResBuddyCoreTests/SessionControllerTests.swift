@@ -878,6 +878,68 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertTrue(SessionController.describe(api).contains("код 7"), SessionController.describe(api))
     }
 
+    // MARK: - Default output while streaming
+
+    func testSystemOutputChangeDuringStreamIsReapplied() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        h.recorder.sessions[0].move(to: .streaming)
+        XCTAssertTrue(h.directory.isWatching)
+
+        h.directory.announceDeviceListChange()   // a device came or went...
+        h.clock.now += 0.5
+        h.directory.systemSetsDefault(speakers.id)   // ...and coreaudiod picked the speakers on its own
+        XCTAssertEqual(h.directory.defaultOutput, hiresBuddy.id, "HiRes Buddy is put back at once")
+        XCTAssertNil(h.controller.outputDiverted, "nothing to ask the user")
+
+        // At most 3 automatic re-applies per stream: then it is surfaced instead of fought.
+        for _ in 0..<2 {
+            h.directory.announceDeviceListChange()
+            h.directory.systemSetsDefault(speakers.id)
+            XCTAssertEqual(h.directory.defaultOutput, hiresBuddy.id)
+        }
+        h.directory.announceDeviceListChange()
+        h.directory.systemSetsDefault(speakers.id)
+        XCTAssertEqual(h.directory.defaultOutput, speakers.id, "the 4th time is left alone")
+        XCTAssertEqual(h.controller.outputDiverted, speakers.name)
+        h.controller.reapplyOutput()
+        XCTAssertNil(h.controller.outputDiverted)
+
+        // The headphones stay the output to come back to (the re-applies did not remember the speakers).
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        XCTAssertFalse(h.directory.isWatching, "listeners removed on stop")
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.controller.phase == .off })
+        XCTAssertEqual(h.directory.defaultOutput, xm4Output.id)
+    }
+
+    func testManualOutputChangeDuringStreamIsSurfaced() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        h.recorder.sessions[0].move(to: .streaming)
+
+        h.directory.announceDeviceListChange()
+        h.clock.now += 2.5   // long after any device change: the user's own pick
+        h.directory.systemSetsDefault(speakers.id)
+        XCTAssertEqual(h.directory.defaultOutput, speakers.id, "not taken back automatically")
+        XCTAssertEqual(h.controller.outputDiverted, "MacBook Pro Speakers")
+
+        h.controller.reapplyOutput()
+        XCTAssertEqual(h.directory.defaultOutput, hiresBuddy.id)
+        XCTAssertNil(h.controller.outputDiverted)
+
+        h.directory.systemSetsDefault(speakers.id)
+        XCTAssertEqual(h.controller.outputDiverted, speakers.name)
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        XCTAssertNil(h.controller.outputDiverted, "cleared when the stream ends")
+        XCTAssertFalse(h.directory.isWatching)
+        await spin(until: { h.controller.phase == .off })
+    }
+
     /// Yields the main actor (the controller's timers run on the main queue) until `done` or the timeout.
     private func spin(until done: () -> Bool, timeout: TimeInterval = 3) async {
         let end = Date(timeIntervalSinceNow: timeout)
@@ -901,6 +963,7 @@ private final class Harness {
     let link = FakeLink()
     let defaults: UserDefaults
     let recorder = SessionRecorder()
+    let clock = FakeClock()
     var controller: SessionController!
     /// What `listPaired` returns; tests may change it between refreshes.
     var paired: [Headphones]
@@ -938,7 +1001,8 @@ private final class Harness {
             isConnected: { [link] _ in link.next() },
             requestMicrophone: { $0(true) },   // synchronous: the tests drive the phases step by step
             installer: installer,
-            timing: timing)
+            timing: timing,
+            clock: { [clock] in clock.now })
     }
 }
 
@@ -981,7 +1045,35 @@ private final class FakeDirectory: AudioDeviceDirectory {
             throw OutputDeviceError.coreAudio(-1)
         }
         defaultOutput = id
+        defaultOutputChanged?()   // as CoreAudio: every change is announced, ours included
     }
+
+    private var defaultOutputChanged: (() -> Void)?
+    private var devicesChanged: (() -> Void)?
+    var isWatching: Bool { defaultOutputChanged != nil }
+    func startWatching(defaultOutputChanged: @escaping () -> Void, devicesChanged: @escaping () -> Void) {
+        self.defaultOutputChanged = defaultOutputChanged
+        self.devicesChanged = devicesChanged
+    }
+    func stopWatching() {
+        defaultOutputChanged = nil
+        devicesChanged = nil
+    }
+
+    /// As coreaudiod (or the user in Control Center) setting the default output.
+    func systemSetsDefault(_ id: AudioDeviceID) {
+        defaultOutput = id
+        defaultOutputChanged?()
+    }
+
+    /// As coreaudiod announcing a device that appeared or went away.
+    func announceDeviceListChange() { devicesChanged?() }
+}
+
+/// A clock the tests move by hand.
+@MainActor
+private final class FakeClock {
+    var now: TimeInterval = 1000
 }
 
 private final class FakeCapture: PCMSource, RateFollowingSource {

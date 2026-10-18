@@ -41,6 +41,11 @@ public final class SessionController: ObservableObject {
         var restoreTries = 10
         /// stop waits for SUSPEND and CLOSE answers, at most 1 s each.
         var closeTimeout: TimeInterval = 5
+        /// While streaming, the default output leaving HiRes Buddy this soon after a device came or went is macOS's
+        /// own "preferred device" pick (e.g. coreaudiod moving it to the speakers): HiRes Buddy is put back.
+        var systemOutputSwitchWindow: TimeInterval = 2
+        /// Automatic put-backs per stream; beyond that the change is shown to the user instead of fought.
+        var maxAutoReapplies = 3
     }
 
     private enum Keys {
@@ -100,6 +105,10 @@ public final class SessionController: ObservableObject {
     /// Why the last driver install failed; nil otherwise.
     @Published public private(set) var driverInstallError: String?
 
+    /// While streaming: the name of the output that took over from HiRes Buddy by a manual switch (or after the
+    /// automatic put-backs ran out); nil while HiRes Buddy is the output. See `reapplyOutput`.
+    @Published public private(set) var outputDiverted: String?
+
     /// The "HiRes Buddy" virtual device is present (as of the last `recheckDriver`).
     @Published public private(set) var driverInstalled = false
 
@@ -147,6 +156,12 @@ public final class SessionController: ObservableObject {
     private let requestMicrophone: @MainActor (@escaping @MainActor @Sendable (Bool) -> Void) -> Void
     private let installer: @MainActor () async throws -> Void
     private let timing: Timing
+    /// Monotonic seconds, for telling a system output switch from a manual one.
+    private let clock: @MainActor () -> TimeInterval
+    /// When a device last came or went (`clock`), while the output is watched.
+    private var lastDeviceListChange: TimeInterval?
+    /// Automatic HiRes Buddy put-backs in the current stream.
+    private var autoReapplies = 0
     private let log = Logger(subsystem: "HiResBuddy", category: "app")
     /// Address of the headphones being streamed to.
     private var address = ""
@@ -173,7 +188,8 @@ public final class SessionController: ObservableObject {
          isConnected: @escaping @MainActor (String) -> Bool = { IOBluetoothDevice(addressString: $0)?.isConnected() ?? false },
          requestMicrophone: @escaping @MainActor (@escaping @MainActor @Sendable (Bool) -> Void) -> Void = MicrophonePermission.request,
          installer: @escaping @MainActor () async throws -> Void = { try await DriverInstaller.install() },
-         timing: Timing = Timing()) {
+         timing: Timing = Timing(),
+         clock: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.defaults = defaults
         self.listPaired = listPaired
         self.makeSession = makeSession
@@ -183,6 +199,7 @@ public final class SessionController: ObservableObject {
         self.requestMicrophone = requestMicrophone
         self.installer = installer
         self.timing = timing
+        self.clock = clock
         driverInstalled = switcher.deviceID(named: AudioCapture.deviceName) != nil
         let mode = defaults.data(forKey: Keys.qualityMode).flatMap { try? JSONDecoder().decode(QualityMode.self, from: $0) }
             ?? .auto
@@ -283,6 +300,7 @@ public final class SessionController: ObservableObject {
             return fail("Не удалось сделать HiRes Buddy выходом по умолчанию (\(error))")
         }
         address = target.id
+        autoReapplies = 0
         // The driver applies the Mac's volume itself: the Streamer's gain stays 1.
         let session = makeSession(device)
         self.session = session
@@ -325,6 +343,7 @@ public final class SessionController: ObservableObject {
             guard let streamer else { return }
             fallingBackToAptXHD = false
             phase = .stopping
+            stopWatchingOutput()
             log.info("disable")
             restoreOutput()
             streamer.stop()
@@ -369,7 +388,10 @@ public final class SessionController: ObservableObject {
     private func sessionChanged(_ state: HBSessionState, _ err: Error?) {
         switch state {
         case .streaming:
-            if phase == .connecting { phase = .streaming }
+            if phase == .connecting {
+                phase = .streaming
+                startWatchingOutput()
+            }
             if let rates = session?.discoveredLDACRates, rates != 0 { rememberLDACRates(rates, for: address) }
             // Every free endpoint was asked before SET_CONFIGURATION: the discovery is the headphones' whole offer.
             if let session, session.discoveryComplete {
@@ -425,6 +447,7 @@ public final class SessionController: ObservableObject {
     private func sessionEnded(failed: Bool, headphonesLeft left: Bool = false, returning: Bool = true) {
         guard streamer != nil, !isReturningHeadphones else { return }
         stats = nil
+        stopWatchingOutput()
         restoreOutput()
         if failed && !left && !returning {
             log.info("failed before any takeover: nothing to wait for")
@@ -472,6 +495,7 @@ public final class SessionController: ObservableObject {
     }
 
     private func finishReturn() {
+        stopWatchingOutput()
         streamer = nil   // kept until now: the session's restore hook runs on in the background
         session = nil
         capture = nil
@@ -500,6 +524,67 @@ public final class SessionController: ObservableObject {
             return fail("Наушники без LDAC; aptX HD не удалось включить — наушники не вернулись, включите ещё раз")
         }
         enable()
+    }
+
+    // MARK: - The default output while streaming
+
+    /// Puts HiRes Buddy back as the default output after the user (or macOS, past the automatic put-backs) chose
+    /// another one during the stream. The output to come back to after the stream stays the one from before it.
+    public func reapplyOutput() {
+        guard phase == .streaming, let ours = switcher.deviceID(named: AudioCapture.deviceName) else { return }
+        do {
+            try switcher.reapply(ours)
+            log.info("output put back on HiRes Buddy by the user")
+            outputDiverted = nil
+        } catch {
+            log.error("cannot put the output back on HiRes Buddy: \(error)")
+        }
+    }
+
+    /// The default output can leave HiRes Buddy mid-stream (coreaudiod picks a "preferred" device when one comes or
+    /// goes; the user picks one in Control Center): the music would go to that device, not the headphones.
+    private func startWatchingOutput() {
+        lastDeviceListChange = nil
+        switcher.onDeviceListChanged = { [weak self] in
+            MainActor.assumeIsolated { self?.lastDeviceListChange = self?.clock() }
+        }
+        switcher.onDefaultOutputChanged = { [weak self] id in
+            MainActor.assumeIsolated { self?.defaultOutputChanged(to: id) }
+        }
+    }
+
+    private func stopWatchingOutput() {
+        switcher.onDefaultOutputChanged = nil
+        switcher.onDeviceListChanged = nil
+        lastDeviceListChange = nil
+        outputDiverted = nil
+    }
+
+    /// Shortly after a device list change: macOS's own switch, undone (up to `maxAutoReapplies` per stream).
+    /// Otherwise (or past the cap): the user's, shown with a way back (`reapplyOutput`).
+    private func defaultOutputChanged(to id: AudioDeviceID) {
+        guard phase == .streaming, let ours = switcher.deviceID(named: AudioCapture.deviceName) else { return }
+        if id == ours {
+            outputDiverted = nil
+            return
+        }
+        guard id != AudioDeviceID(kAudioObjectUnknown), let name = switcher.name(of: id) else { return }
+        let bySystem = lastDeviceListChange.map { clock() - $0 <= timing.systemOutputSwitchWindow } ?? false
+        if bySystem && autoReapplies < timing.maxAutoReapplies {
+            autoReapplies += 1
+            log.info("default output moved to \(name, privacy: .public) after a device change: putting HiRes Buddy back (\(self.autoReapplies)/\(self.timing.maxAutoReapplies))")
+            do {
+                try switcher.reapply(ours)
+                return
+            } catch {
+                log.error("cannot put the output back on HiRes Buddy: \(error)")
+            }
+        } else if bySystem {
+            log.info("default output moved to \(name, privacy: .public) again: not fighting it, asking the user")
+        } else {
+            log.info("default output switched to \(name, privacy: .public) during the stream")
+        }
+        outputDiverted = name
     }
 
     // MARK: - Codec choice and capability cache

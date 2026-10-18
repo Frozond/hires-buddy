@@ -16,10 +16,38 @@ protocol AudioDeviceDirectory {
     /// `kAudioObjectUnknown` if there is none.
     func currentDefaultOutput() -> AudioDeviceID
     func setDefaultOutput(_ id: AudioDeviceID) throws
+    /// Calls the handlers on the main queue when the default output or the device list changes, until
+    /// `stopWatching`. A second call replaces the handlers.
+    func startWatching(defaultOutputChanged: @escaping () -> Void, devicesChanged: @escaping () -> Void)
+    func stopWatching()
 }
 
-struct CoreAudioDeviceDirectory: AudioDeviceDirectory {
+final class CoreAudioDeviceDirectory: AudioDeviceDirectory {
     private static let system = AudioObjectID(kAudioObjectSystemObject)
+    /// The installed listener blocks, kept to remove exactly them.
+    private var listeners: [(AudioObjectPropertySelector, AudioObjectPropertyListenerBlock)] = []
+
+    deinit { stopWatching() }
+
+    func startWatching(defaultOutputChanged: @escaping () -> Void, devicesChanged: @escaping () -> Void) {
+        stopWatching()
+        for (selector, handler) in [(kAudioHardwarePropertyDefaultOutputDevice, defaultOutputChanged),
+                                    (kAudioHardwarePropertyDevices, devicesChanged)] {
+            var address = Self.address(selector)
+            let block: AudioObjectPropertyListenerBlock = { _, _ in handler() }
+            if AudioObjectAddPropertyListenerBlock(Self.system, &address, DispatchQueue.main, block) == noErr {
+                listeners.append((selector, block))
+            }
+        }
+    }
+
+    func stopWatching() {
+        for (selector, block) in listeners {
+            var address = Self.address(selector)
+            _ = AudioObjectRemovePropertyListenerBlock(Self.system, &address, DispatchQueue.main, block)
+        }
+        listeners = []
+    }
 
     func outputDevices() -> [AudioDeviceInfo] {
         var address = Self.address(kAudioHardwarePropertyDevices)

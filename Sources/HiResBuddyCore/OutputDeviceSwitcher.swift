@@ -53,6 +53,13 @@ public final class OutputDeviceSwitcher {
     /// UID of the fallback output `restore` made default (it may be replaced by the remembered device later).
     private var fellBackTo: String?
     private let log = Logger(subsystem: "HiResBuddy", category: "output")
+    private var watching = false
+
+    /// Called on the main queue with the new default output whenever it changes (by anyone, this switcher
+    /// included). Setting either handler starts watching CoreAudio; clearing both stops it.
+    public var onDefaultOutputChanged: ((AudioDeviceID) -> Void)? { didSet { updateWatching() } }
+    /// Called on the main queue whenever a device appears or goes away.
+    public var onDeviceListChanged: (() -> Void)? { didSet { updateWatching() } }
 
     /// Remembers in memory only.
     public convenience init() { self.init(directory: CoreAudioDeviceDirectory()) }
@@ -68,6 +75,29 @@ public final class OutputDeviceSwitcher {
         if let defaults, let uid = defaults.string(forKey: Keys.previousUID) {
             previous = Remembered(uid: uid, name: defaults.string(forKey: Keys.previousName) ?? uid)
         }
+    }
+
+    deinit { if watching { directory.stopWatching() } }
+
+    private func updateWatching() {
+        let wanted = onDefaultOutputChanged != nil || onDeviceListChanged != nil
+        guard wanted != watching else { return }
+        watching = wanted
+        if wanted {
+            directory.startWatching(
+                defaultOutputChanged: { [weak self] in
+                    guard let self else { return }
+                    self.onDefaultOutputChanged?(self.current())
+                },
+                devicesChanged: { [weak self] in self?.onDeviceListChanged?() })
+        } else {
+            directory.stopWatching()
+        }
+    }
+
+    /// The name of the output device `id`, nil if it is not an output (or gone).
+    public func name(of id: AudioDeviceID) -> String? {
+        directory.outputDevices().first { $0.id == id }?.name
     }
 
     /// First output device whose name equals `name`, nil if none.
@@ -90,6 +120,12 @@ public final class OutputDeviceSwitcher {
             previous = Remembered(uid: fb.uid, name: fb.name)
         }
         fellBackTo = nil
+        try directory.setDefaultOutput(id)
+    }
+
+    /// Makes `id` the default output again without touching the remembered device: for putting HiRes Buddy back
+    /// while streaming after something else took the output (`switchTo` would remember that one instead).
+    public func reapply(_ id: AudioDeviceID) throws {
         try directory.setDefaultOutput(id)
     }
 
