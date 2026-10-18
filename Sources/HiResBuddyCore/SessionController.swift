@@ -304,6 +304,8 @@ public final class SessionController: ObservableObject {
         // The driver applies the Mac's volume itself: the Streamer's gain stays 1.
         let session = makeSession(device)
         self.session = session
+        // Spike knob, no UI: `defaults write <app> startDelayAfterTakeover -float 12`
+        session.startDelayAfterTakeover = max(0, UserDefaults.standard.double(forKey: "startDelayAfterTakeover"))
         self.capture = capture
         let rate = rateSource.flatMap { LDACSampleRate(rawValue: $0.sampleRate) } ?? .hz48000
         let streamer = Streamer(session: session, codec: codec, sampleRate: rate, quality: quality)

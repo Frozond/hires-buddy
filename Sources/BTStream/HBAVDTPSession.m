@@ -457,6 +457,15 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     if (fd < 0) { [self failWithCode:HBErrorTransportFailed message:@"transport channel could not be opened"]; return; }
     _transportFD = fd;
     _transportGeneration++;
+    if (self.startDelayAfterTakeover > 0 && _tookOver) {
+        // Let bluetoothd's own A2DP retry (rejected by the sink ~10 s after the takeover) happen in silence: the
+        // state stays Configured; a stop bumps the epoch and cancels the START.
+        SLOG(@"delaying START by %.1f s (startDelayAfterTakeover)", self.startDelayAfterTakeover);
+        [self after:[self nanoseconds:self.startDelayAfterTakeover] do:^(HBAVDTPSession *me) {
+            [me sendOrFail:HBAVDTPStart payload:me.acpPayload];
+        }];
+        return;
+    }
     [self sendOrFail:HBAVDTPStart payload:self.acpPayload];
 }
 

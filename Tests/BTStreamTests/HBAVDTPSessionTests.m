@@ -122,6 +122,58 @@ static uint8_t SignalOf(NSData *msg) { return msg.length > 1 ? ((const uint8_t *
     [_fake reply:HEX(@"72 07")];
 }
 
+/// Negotiation up to the OPEN accept: the transport is handed over right then, and START follows (at once or after
+/// startDelayAfterTakeover).
+- (void)driveToOpenAccepted {
+    [_session startWithSampleRateBit:0x10];
+    [self replyDiscoverAndCaps:YES];
+    [_fake reply:HEX(@"52 03")];
+    [_fake reply:HEX(@"62 06")];
+}
+
+- (BOOL)startWasSent {
+    for (NSData *d in _fake.sent) if (SignalOf(d) == HBAVDTPStart) return YES;
+    return NO;
+}
+
+- (void)testStartIsDelayedAfterTakeover {
+    _session.startDelayAfterTakeover = 0.3;
+    [_session setValue:@YES forKey:@"tookOver"];
+    [self driveToOpenAccepted];
+    XCTAssertTrue(_handedOver, @"the transport is ready");
+    XCTAssertFalse([self startWasSent], @"START waits for the delay");
+    XCTAssertEqual(_session.state, HBSessionConfigured);
+    [self spinUntil:^BOOL { return NO; } timeout:0.15];
+    XCTAssertFalse([self startWasSent]);
+    [self spinUntil:^BOOL { return [self startWasSent]; } timeout:2];
+    XCTAssertTrue([self startWasSent], @"START follows after the delay");
+    [_fake reply:HEX(@"72 07")];
+    XCTAssertEqual(_session.state, HBSessionStreaming);
+}
+
+- (void)testStartIsImmediateWithoutDelayOrTakeover {
+    _session.startDelayAfterTakeover = 0.3;                           // no takeover: the delay does not apply
+    [self driveToOpenAccepted];
+    XCTAssertTrue([self startWasSent]);
+}
+
+- (void)testStartIsImmediateWithZeroDelayAfterTakeover {
+    [_session setValue:@YES forKey:@"tookOver"];
+    [self driveToOpenAccepted];
+    XCTAssertTrue([self startWasSent]);
+}
+
+- (void)testStopDuringStartDelayCancelsStart {
+    _session.startDelayAfterTakeover = 0.2;
+    [_session setValue:@YES forKey:@"tookOver"];
+    _session.restoreHook = ^{};
+    [self driveToOpenAccepted];
+    XCTAssertFalse([self startWasSent]);
+    [_session stopAndRestoreSystemAudio];
+    [self spinUntil:^BOOL { return NO; } timeout:0.5];
+    XCTAssertFalse([self startWasSent], @"a stop during the wait cancels the START");
+}
+
 - (void)testHappyPathReachesStreaming {
     [self driveToStreaming];
     XCTAssertEqual(_session.state, HBSessionStreaming);

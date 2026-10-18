@@ -252,6 +252,10 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 @property NSTimeInterval transactionTimeout;
 /// Deadline for one signaling-channel open (default 3 s); no callback by then counts as a failed attempt.
 @property NSTimeInterval signalingOpenTimeout;
+/// Spike knob (default 0 = off): when > 0 and this session took over macOS's link, AVDTP START is sent this many
+/// seconds after the transport is ready instead of at once, so bluetoothd's own A2DP retry (rejected by the sink
+/// ~10 s after the takeover) lands in silence. The state stays Configured meanwhile; a stop cancels the START.
+@property NSTimeInterval startDelayAfterTakeover;
 /// Pause between failed signaling-open attempts (default 1 s).
 @property NSTimeInterval openRetryInterval;
 /// Signaling-open attempts before Failed HBErrorChannelOpenFailed (default 10).

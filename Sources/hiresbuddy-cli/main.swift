@@ -21,9 +21,9 @@ func die(_ message: String, code: Int32 = 64) -> Never {
 
 let usage = """
     usage: hiresbuddy-cli probe
-           hiresbuddy-cli play <wav> [--addr xx-xx-xx-xx-xx-xx] [--codec ldac|aptxhd] [--quality hq|sq|mq|auto]
-           hiresbuddy-cli system [--addr xx-xx-xx-xx-xx-xx] [--codec ldac|aptxhd] [--quality hq|sq|mq|auto]
-    (--addr defaults to $LDAC_ADDR; --codec to ldac; --quality applies to LDAC only)
+           hiresbuddy-cli play <wav> [--addr xx-xx-xx-xx-xx-xx] [--codec ldac|aptxhd] [--quality hq|sq|mq|auto] [--start-delay seconds]
+           hiresbuddy-cli system [--addr xx-xx-xx-xx-xx-xx] [--codec ldac|aptxhd] [--quality hq|sq|mq|auto] [--start-delay seconds]
+    (--addr defaults to $LDAC_ADDR; --codec to ldac; --quality applies to LDAC only; --start-delay waits that long after the takeover before START, default 0)
     """
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -55,6 +55,7 @@ var wavPath: String?
 var addr = ProcessInfo.processInfo.environment["LDAC_ADDR"]
 var qualityMode = QualityMode.manual(.sq)
 var codec = CodecKind.ldac
+var startDelay: TimeInterval = 0
 while !args.isEmpty {
     let arg = args.removeFirst()
     switch arg {
@@ -65,6 +66,9 @@ while !args.isEmpty {
         case "aptxhd", "aptx-hd": codec = .aptxHD
         default: die(usage)
         }
+    case "--start-delay":
+        guard !args.isEmpty, let v = TimeInterval(args.removeFirst()), v >= 0 else { die(usage) }
+        startDelay = v
     case "--addr":
         guard !args.isEmpty else { die(usage) }
         addr = args.removeFirst()
@@ -149,6 +153,7 @@ if let wavPath {
 }
 
 let session = HBAVDTPSession(device: device, helper: HBTransportHelperClient())
+session.startDelayAfterTakeover = startDelay
 session.logHandler = { printError("session: \($0)") }
 let streamer = Streamer(session: session, codec: codec, sampleRate: sampleRate, quality: .sq)
 streamer.qualityMode = qualityMode
