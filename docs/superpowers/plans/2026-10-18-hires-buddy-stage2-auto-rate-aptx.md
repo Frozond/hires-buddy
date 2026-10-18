@@ -194,10 +194,24 @@ public final class AptXHDEncoder: AudioCodec {
 - [ ] **Step 2:** Если задержка убирает глюк — включить её в приложении с индикацией «Подготовка… 12 с»; если нет — зафиксировать в README и закрыть.
 - [ ] **Step 3: Commit** `spike: delay START past bluetoothd's A2DP retry` (или `docs:` если отклонено).
 
+### Task 8: Слежение за системным выводом во время потока
+
+**Files:**
+- Modify: `Sources/HiResBuddyCore/OutputDeviceSwitcher.swift` (listener `kAudioHardwarePropertyDefaultOutputDevice` + `kAudioHardwarePropertyDevices`), `SessionController.swift`, `PanelView.swift`
+- Test: `Tests/HiResBuddyCoreTests/SessionControllerTests.swift`
+
+**Interfaces:**
+- `OutputDeviceSwitcher.onDefaultOutputChanged: ((AudioDeviceID) -> Void)?` и `onDeviceListChanged: (() -> Void)?` (через `AudioDeviceDirectory` seam для тестов).
+- `SessionController`: во время `.streaming`, если default output ≠ «HiRes Buddy»: если смена произошла ≤ 2 с после изменения списка устройств (системный «preferred device» при появлении/исчезновении устройства) — вернуть «HiRes Buddy» автоматически и залогировать; иначе считать ручной сменой: `@Published outputDiverted: String?` = имя нового устройства, панель показывает «Вывод переключён на <имя>» с кнопкой «Вернуть в Hi-Res» (вызывает `switchTo(HiRes Buddy)`). Наблюдение на XM4 18.10 09:17: coreaudiod сам переставил default на BuiltInSpeaker во время потока, приложение не заметило, музыка ушла в колонки.
+
+- [ ] **Step 1: Тесты** — `testSystemOutputChangeDuringStreamIsReapplied` (список изменился → через 0.5 с default стал speakers → контроллер вернул HiRes Buddy), `testManualOutputChangeDuringStreamIsSurfaced` (default сменился без изменения списка → `outputDiverted == "MacBook Pro Speakers"`, автоматически не возвращается; `reapplyOutput()` возвращает).
+- [ ] **Step 2: FAIL → реализовать → PASS.**
+- [ ] **Step 3: Commit** `feat: watch the default output while streaming`.
+
 ---
 
 ## Самопроверка
 
 - Спека: Авто (T3), следование за частотой (T4), aptX HD (T5–T6), мультиустройство/кодек в панели (T1, T6), быстрые отказы и анти-цель (T2), глюк (T7). AVRCP-громкость и Control Center — в этап 3.
 - Имена: `CodecKind`, `CodecCapabilities`, `AudioCodec`, `EncodedPacket` (T5) используются в T6; `HBCodecConfig`, `startWithCodec:sampleRateBit:` (T5) — в T6; `tookOver` (T2) — в T2/T6; `QualityMode`, `AutoQualityController.observe` (T3) — в T3/T6; `reconfigureWithSampleRateBit:` (T4).
-- Review Focus 1–5 → T6, T3, T4, T2, T2.
+- Review Focus 1–5 → T6, T3, T4, T2, T2. T8 добавлена по наблюдению на железе 18.10 (default output ушёл в колонки во время потока).
