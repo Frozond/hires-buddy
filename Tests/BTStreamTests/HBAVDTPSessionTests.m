@@ -655,4 +655,73 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
     XCTAssertEqual(_recorder.lastError.code, HBErrorSinkRejected);
 }
 
+/// Streaming on `ch`, then a reconfigure to 96 kHz whose RECONFIGURE the sink rejects; CLOSE accepted, DISCOVER sent.
+- (void)reconfigureUpToRediscoverOn:(HBFakeSignalingChannel *)ch session:(HBAVDTPSession *)s {
+    [s startWithSampleRateBit:0x10];
+    [self negotiateUpToOpenOn:ch];
+    Answer(ch, 2, @"");
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+    [s reconfigureWithSampleRateBit:0x04];
+    Answer(ch, 2, @"");                                               // SUSPEND
+    Answer(ch, 3, @"07 29");                                          // RECONFIGURE rejected
+    Answer(ch, 2, @"");                                               // CLOSE
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPDiscover);
+}
+
+- (void)testReopenRediscoversWhileTheEndpointIsStillInUse {
+    NSMutableArray<NSNumber *> *peers = [NSMutableArray array], *provided = [NSMutableArray array];
+    HBFakeSignalingChannel *ch = [self newFakeChannelKeepingPeerIn:peers];
+    HBAVDTPSession *s = [self sessionOn:ch provided:provided peers:peers];
+    HBSessionRecorder *rec = [HBSessionRecorder new];
+    s.delegate = rec;
+    [self reconfigureUpToRediscoverOn:ch session:s];
+    NSUInteger sent = ch.sent.count;
+    Answer(ch, 2, @"0e 08");                                          // seid 3 still in use
+    XCTAssertEqual(ch.sent.count, sent, @"no GET_CAPABILITIES on a busy endpoint");
+    XCTAssertNotEqual(s.state, HBSessionFailed);
+    [self spinUntil:^BOOL { return ch.sent.count > sent; } timeout:2];
+    [self negotiateUpToOpenOn:ch];                                    // second DISCOVER: free → … → OPEN
+    Answer(ch, 2, @"");
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+    XCTAssertEqual(s.negotiatedSampleRateBit, 0x04);
+    XCTAssertEqual(provided.count, 2u);
+    XCTAssertEqual(s.transportGeneration, 2u);
+    XCTAssertNil(rec.lastError);
+    s = nil;
+    for (NSNumber *fd in peers) close(fd.intValue);
+}
+
+- (void)testStopDuringReopenCloses {
+    NSMutableArray<NSNumber *> *peers = [NSMutableArray array], *provided = [NSMutableArray array];
+    HBFakeSignalingChannel *ch = [self newFakeChannelKeepingPeerIn:peers];
+    HBAVDTPSession *s = [self sessionOn:ch provided:provided peers:peers];
+    __block int restored = 0;
+    s.restoreHook = ^{ restored++; };
+    HBSessionRecorder *rec = [HBSessionRecorder new];
+    s.delegate = rec;
+    [self reconfigureUpToRediscoverOn:ch session:s];
+    [s stopAndRestoreSystemAudio];
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPClose);
+    Answer(ch, 3, @"31");                                             // nothing open any more: refused, still done
+    XCTAssertEqual(s.state, HBSessionClosed);
+    XCTAssertEqual(s.transportFD, -1);
+    XCTAssertFalse(s.reconfiguring);
+    XCTAssertEqual(restored, 1);
+    XCTAssertEqual(provided.count, 1u, @"no new transport");
+    XCTAssertEqualObjects(rec.states.lastObject, @(HBSessionClosed));
+    s = nil;
+    for (NSNumber *fd in peers) close(fd.intValue);
+}
+
+- (void)testReconfigureOnlyFromStreaming {
+    [self driveToStreaming];
+    [_fake reply:HEX(@"00 09 0c")];                                   // the sink suspended the stream
+    NSUInteger sent = _fake.sent.count;
+    [_session reconfigureWithSampleRateBit:0x04];
+    XCTAssertEqual(_fake.sent.count, sent);
+    XCTAssertFalse(_session.reconfiguring);
+}
+
 @end

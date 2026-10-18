@@ -261,6 +261,20 @@ final class SessionControllerTests: XCTestCase {
         await spin(until: { !h.controller.isReturningHeadphones })
     }
 
+    func testStreamStartsAtTheDeviceRate() async {
+        let h = Harness()
+        h.capture.sampleRate = 96_000                       // the player left the device at 96 kHz
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        XCTAssertEqual(h.recorder.sessions[0].startedBit, LDACSampleRate.hz96000.avdtpBit)
+        XCTAssertEqual(h.controller.streamer?.sampleRate, .hz96000)
+        h.recorder.sessions[0].move(to: .streaming)
+        XCTAssertEqual(h.controller.phase, .streaming)
+        h.controller.setEnabled(false)
+        h.directory.devices.append(xm4Output)
+        await spin(until: { !h.controller.isReturningHeadphones })
+    }
+
     func testHeadphonesThatLeftEndTheWaitQuicklyWithoutPaging() async {
         var timing = Harness.fastTiming
         timing.headphonesLeftTimeout = 0.3
@@ -720,8 +734,13 @@ private final class FakeDirectory: AudioDeviceDirectory {
 
 private final class FakeCapture: PCMSource, RateFollowingSource {
     var onRateChange: ((Int) -> Void)?
+    /// The device rate at enable (AudioCapture reads it).
+    var sampleRate = 48_000
     /// As AudioCapture when the player switches the device rate.
-    func changeRate(to hz: Int) { onRateChange?(hz) }
+    func changeRate(to hz: Int) {
+        sampleRate = hz
+        onRateChange?(hz)
+    }
     private var sink: ((UnsafeBufferPointer<Float>) -> Void)?
     private(set) var started = false
     private(set) var stopped = false

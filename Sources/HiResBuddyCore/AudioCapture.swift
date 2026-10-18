@@ -46,14 +46,25 @@ public final class AudioCapture: PCMSource, RateFollowingSource {
                                    mElement: kAudioObjectPropertyElementMain)
     }
 
-    /// Finds the device and sets its nominal sample rate.
-    public init(deviceName: String = AudioCapture.deviceName, sampleRate: Int) throws {
+    /// Finds the device. `sampleRate` nil: capture at the device's current rate, set only when the stream cannot carry
+    /// it (`followRate`); `sampleRate` given: the device is set to it.
+    public init(deviceName: String = AudioCapture.deviceName, sampleRate: Int? = nil) throws {
         guard let id = OutputDeviceSwitcher(directory: CoreAudioDeviceDirectory()).deviceID(named: deviceName) else { throw HBError.deviceNotInstalled }
         device = id
-        self.sampleRate = sampleRate
         try Self.requireStereoFloatInput(id)
-        let status = Self.setNominalRate(id, Float64(sampleRate))
-        if status != noErr { throw HBError.coreAudio(status) }
+        let rate: Int
+        let setDevice: Bool
+        if let sampleRate {
+            (rate, setDevice) = (sampleRate, true)
+        } else {
+            guard let current = Self.nominalRate(id) else { throw HBError.coreAudio(kAudioHardwareUnspecifiedError) }
+            (rate, setDevice) = Self.followRate(deviceRate: current)
+        }
+        self.sampleRate = rate
+        if setDevice, Self.nominalRate(id) != Float64(rate) {
+            let status = Self.setNominalRate(id, Float64(rate))
+            if status != noErr { throw HBError.coreAudio(status) }
+        }
     }
 
     private static func setNominalRate(_ id: AudioDeviceID, _ rate: Float64) -> OSStatus {

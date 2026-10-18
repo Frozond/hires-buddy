@@ -229,7 +229,6 @@ final class StreamerTests: XCTestCase {
         _ = h.reader.finish()
     }
 
-    /// Each RTP timestamp advances by the previous packet's LDAC frames × 128 samples (48 kHz).
     func testRateChangeReconfiguresStream() throws {
         let h = try Harness()
         let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq)
@@ -293,6 +292,48 @@ final class StreamerTests: XCTestCase {
         XCTAssertNotNil(LDACSampleRate(rawValue: AudioCapture.followRate(deviceRate: 192_000).streamRate))
     }
 
+    func testReopenOnTheSameFDNumberPreparesTheNewSocket() throws {
+        let h = try Harness()
+        h.session.reopensTransport = true
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq)
+        let source = SineSource(rate: 48000, seconds: 6, preroll: 0.3)
+        try streamer.start(source: source)
+        spin(1.0)
+        let fd = h.session.transportFD
+        source.switchRate(to: 96000)
+        streamer.reconfigure(sampleRate: .hz96000)
+        spin(1.6)
+        XCTAssertEqual(h.session.transportFD, fd, "same fd number, new socket")
+        XCTAssertNotEqual(fcntl(fd, F_GETFL) & O_NONBLOCK, 0, "made non-blocking again")
+        var noSigPipe: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, &len)
+        XCTAssertNotEqual(noSigPipe, 0, "SO_NOSIGPIPE set again")
+        streamer.stop()
+        let packets = h.reader.finish() + (h.session.reopenedReader?.finish() ?? [])
+        XCTAssertGreaterThan(h.session.reopenedReader?.count ?? 0, 50, "packets go to the new socket")
+        let seqs = packets.map { UInt16($0[2]) << 8 | UInt16($0[3]) }
+        XCTAssertEqual(seqs, (0..<seqs.count).map { UInt16($0) }, "no sequence gap")
+    }
+
+    func testEncoderSwapKeepsAutoQuality() throws {
+        let h = try Harness()
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq)
+        streamer.qualityMode = .auto
+        try streamer.start(source: SineSource(rate: 48000, seconds: 3, preroll: 0.3))
+        spin(0.3)
+        XCTAssertTrue(streamer.engineQualities! == (.hq, .hq))
+        // Auto steps down after the new-rate encoder was made (at hq) but before it is installed
+        streamer.beforeEncoderInstall = { streamer.forceAutoStepDown() }
+        streamer.reconfigure(sampleRate: .hz96000)
+        guard let q = streamer.engineQualities else { return XCTFail("no engine") }
+        XCTAssertEqual(q.auto, .sq)
+        XCTAssertEqual(q.encoder, q.auto, "the installed encoder follows the controller")
+        streamer.stop()
+        _ = h.reader.finish()
+    }
+
+    /// Each RTP timestamp advances by the previous packet's LDAC frames × 128 samples (48 kHz).
     private func assertTimestampsFollowFrames(_ packets: [[UInt8]], file: StaticString = #filePath, line: UInt = #line) {
         let stamps = packets.map { $0[4..<8].reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
         for i in packets.indices.dropFirst() {
@@ -455,8 +496,21 @@ private final class FakeSession: HBAVDTPSession {
     }
 
     private var pendingBit: UInt8 = 0
+    /// The reconfigure "reopens": a fresh (blocking) socketpair lands on the same fd number, read by `reopenedReader`.
+    var reopensTransport = false
+    private(set) var reopenedReader: PacketReader?
+
     @objc private func finishReconfigure() {
         guard fakeState == .suspended else { return }
+        if reopensTransport {
+            var sv: [Int32] = [-1, -1]
+            socketpair(AF_UNIX, SOCK_DGRAM, 0, &sv)
+            var size: Int32 = 4 << 20
+            setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+            dup2(sv[0], fd)   // replaces the old socket under the same number
+            close(sv[0])
+            reopenedReader = PacketReader(fd: sv[1])
+        }
         negotiatedBit = pendingBit
         busy = false
         move(to: .streaming)

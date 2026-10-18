@@ -27,6 +27,8 @@ static const NSTimeInterval kConnectPollInterval = 0.2;        // while paging: 
 static const NSTimeInterval kConnectTimeout = 10.0;            // paging deadline per attempt
 static const int64_t kReconnectDelay = 1500 * NSEC_PER_MSEC;
 static const NSTimeInterval kStopStepTimeout = 1.0;
+static const int64_t kRediscoverDelay = 500 * NSEC_PER_MSEC;   // reopen fallback: sink still lists the endpoint in use
+static const int kMaxRediscovers = 3;
 
 static const int kLinkDownChecks = 75;                        // 15 s of 200 ms checks for the ACL to drop
 static const int kReconnectPages = 3;                         // pages for system audio, including the first
@@ -80,6 +82,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     BOOL _restored;                             // restoreHook runs at most once
     BOOL _reconfiguring;                        // reconfigureWithSampleRateBit: in progress
     BOOL _reopening;                            // ... on its CLOSE + renegotiation fallback
+    int _rediscovers;                           // DISCOVER retries on the fallback (endpoint still in use)
 }
 
 - (instancetype)initWithDevice:(IOBluetoothDevice *)dev helper:(HBTransportHelperClient *)helper {
@@ -430,6 +433,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 - (void)transportOpened:(int)fd {
     if (fd < 0) { [self failWithCode:HBErrorTransportFailed message:@"transport channel could not be opened"]; return; }
     _transportFD = fd;
+    _transportGeneration++;
     [self sendOrFail:HBAVDTPStart payload:self.acpPayload];
 }
 
@@ -518,14 +522,26 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 
 - (void)handleAccept:(HBAVDTPSignal)sig message:(NSData *)msg {
     switch (sig) {
-    case HBAVDTPDiscover:
+    case HBAVDTPDiscover: {
+        NSArray<HBAVDTPEndpoint *> *eps = [HBAVDTP parseDiscover:msg];
         _sinks = [NSMutableArray array];
-        for (HBAVDTPEndpoint *ep in [HBAVDTP parseDiscover:msg])
+        BOOL ourEndpointBusy = NO;
+        for (HBAVDTPEndpoint *ep in eps) {
             if (ep.isSink && !ep.inUse) [_sinks addObject:ep];
+            if (ep.seid == _acp && ep.inUse) ourEndpointBusy = YES;
+        }
+        if (_reopening && (ourEndpointBusy || _sinks.count == 0) && _rediscovers < kMaxRediscovers) {
+            // Right after CLOSE some sinks still list the stream's endpoint as in use: ask again shortly.
+            _rediscovers++;
+            SLOG(@"reopen: endpoint %d still in use, DISCOVER again (%d/%d)", _acp, _rediscovers, kMaxRediscovers);
+            [self after:kRediscoverDelay do:^(HBAVDTPSession *me) { [me sendOrFail:HBAVDTPDiscover payload:nil]; }];
+            break;
+        }
         _discoveredSinkCount = _sinks.count;
         _discoveredLDACRates = 0;
         [self queryNextCapabilities];
         break;
+    }
     case HBAVDTPGetCapabilities: {
         HBAVDTPEndpoint *ep = [HBAVDTPEndpoint new];
         [HBAVDTP parseCapabilities:msg into:ep];
@@ -567,6 +583,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
         [self sendOrFail:HBAVDTPStart payload:self.acpPayload];
         break;
     case HBAVDTPClose:                            // reconfigure fallback: the stream is gone, set it up again
+        if (!_reopening) break;
         [self closeTransport];
         [self sendOrFail:HBAVDTPDiscover payload:nil];
         break;
@@ -600,8 +617,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 - (BOOL)reconfiguring { return _reconfiguring; }
 
 - (void)reconfigureWithSampleRateBit:(uint8_t)sfBit {
-    BOOL open = _state == HBSessionStreaming || _state == HBSessionSuspended;
-    if (!open || _stopping || _pending || _reconfiguring || !_sig) {
+    if (_state != HBSessionStreaming || _stopping || _pending || _reconfiguring || !_sig) {
         SLOG(@"reconfigure to 0x%02x ignored in state %ld%@", sfBit, (long)_state, _pending ? @" (busy)" : @"");
         return;
     }
@@ -609,9 +625,9 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     SLOG(@"reconfiguring: rate bit 0x%02x -> 0x%02x", _negotiatedSampleRateBit, sfBit);
     _reconfiguring = YES;
     _reopening = NO;
+    _rediscovers = 0;
     _sfBit = sfBit;
-    if (_state == HBSessionStreaming) [self sendOrFail:HBAVDTPSuspend payload:self.acpPayload];
-    else [self sendReconfigure];
+    [self sendOrFail:HBAVDTPSuspend payload:self.acpPayload];
 }
 
 - (void)sendReconfigure {

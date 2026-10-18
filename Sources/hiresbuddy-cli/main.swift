@@ -101,11 +101,11 @@ if let wavPath {
     print(String(format: "%@: %d Hz, %.1f s → %@ (%@), LDAC %@",
                  wavPath, w.sampleRate.rawValue, w.duration, device.name ?? "?", address, qualityLabel))
 } else {
-    sampleRate = .hz48000
     let c: AudioCapture
-    do { c = try AudioCapture(sampleRate: sampleRate.rawValue) } catch {
+    do { c = try AudioCapture() } catch {   // at the device's current rate
         die("\(AudioCapture.deviceName): \(error) (install it with driver/build.sh and driver/install.sh)", code: 69)
     }
+    sampleRate = LDACSampleRate(rawValue: c.sampleRate) ?? .hz48000
     let s = OutputDeviceSwitcher()
     guard let hiresBuddy = s.deviceID(named: AudioCapture.deviceName) else { die("\(AudioCapture.deviceName) vanished", code: 69) }
     do { try s.switchTo(hiresBuddy) } catch { die("cannot make \(AudioCapture.deviceName) the default output: \(error)", code: 70) }

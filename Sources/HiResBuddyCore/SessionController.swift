@@ -135,7 +135,7 @@ public final class SessionController: ObservableObject {
              HBAVDTPSession(device: $0, helper: HBTransportHelperClient())
          },
          makeCapture: @escaping @MainActor () throws -> PCMSource = {
-             try AudioCapture(sampleRate: LDACSampleRate.hz48000.rawValue)
+             try AudioCapture()   // at the device's current rate
          },
          switcher: OutputDeviceSwitcher = OutputDeviceSwitcher(persistingIn: .standard),
          isConnected: @escaping @MainActor (String) -> Bool = { IOBluetoothDevice(addressString: $0)?.isConnected() ?? false },
@@ -244,7 +244,9 @@ public final class SessionController: ObservableObject {
         // The driver applies the Mac's volume itself: the Streamer's gain stays 1.
         let session = makeSession(device)
         self.session = session
-        let streamer = Streamer(session: session, sampleRate: .hz48000, quality: quality)
+        // Start at the rate the player has set (AudioCapture already brought it into 44.1–96 kHz).
+        let rate = (capture as? RateFollowingSource).flatMap { LDACSampleRate(rawValue: $0.sampleRate) } ?? .hz48000
+        let streamer = Streamer(session: session, sampleRate: rate, quality: quality)
         streamer.qualityMode = qualityMode
         streamer.onStats = { [weak self] in self?.stats = $0 }
         streamer.onStateChange = { [weak self] state, err in self?.sessionChanged(state, err) }
@@ -325,7 +327,8 @@ public final class SessionController: ObservableObject {
             sessionEnded(failed: false)
         case .failed:
             log.error("session failed: \(err.map { "\($0)" } ?? "?", privacy: .public)")
-            if phase != .stopping { phase = .error(Self.describe(err, session: session)) }
+            if phase != .stopping { phase = .error(Self.describe(err, session: session,
+                                                                 sampleRate: streamer?.sampleRate.rawValue ?? 48_000)) }
             // "No LDAC" only when free sink endpoints answered and none had it; all in use says nothing.
             if Self.isNoHiResCodec(err), let session, session.discoveredSinkCount > 0, session.discoveredLDACRates == 0 {
                 rememberLDACRates(0, for: address)
@@ -499,10 +502,12 @@ public final class SessionController: ObservableObject {
     }
 
     /// `describe`, telling apart the HBErrorNoHiResCodec cases the session can see.
-    static func describe(_ err: Error?, session: HBAVDTPSession?) -> String {
+    static func describe(_ err: Error?, session: HBAVDTPSession?, sampleRate: Int = 48_000) -> String {
         guard Self.isNoHiResCodec(err), let session else { return describe(err) }
         if session.discoveredSinkCount == 0 { return "Аудиоканал наушников занят (другое устройство?) — повторите попытку" }
-        if session.discoveredLDACRates != 0 { return "Наушники не поддерживают LDAC 48 кГц стерео" }
+        if session.discoveredLDACRates != 0 {
+            return "Наушники не поддерживают LDAC \(Self.khz(Double(sampleRate))) кГц стерео"
+        }
         return describe(err)
     }
 

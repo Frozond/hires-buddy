@@ -143,6 +143,9 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 @property(readonly) int transportFD;
 /// 0 when unknown (the helper hands over a bare fd).
 @property(readonly) uint16_t transportMTU;
+/// Bumped each time a transport is handed over (setup, a reconfigure's reopen): a new socket even when the fd
+/// number is reused.
+@property(readonly) NSUInteger transportGeneration;
 /// The LDAC sample-rate bit accepted by the sink; 0 before SET_CONFIGURATION is accepted.
 @property(readonly) uint8_t negotiatedSampleRateBit;
 /// The LDAC sample-rate masks (0x20 44.1, 0x10 48, 0x08 88.2, 0x04 96 kHz) of the sink endpoints that answered
@@ -200,11 +203,13 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 - (void)suspend;
 - (void)resume;
 /// Switches the running stream to another LDAC sample-rate bit; the delegate sees Suspended, then Streaming again
-/// with negotiatedSampleRateBit updated. From Streaming (or Suspended): SUSPEND, RECONFIGURE (signal 5), START —
-/// the transport stays. If the sink refuses SUSPEND or RECONFIGURE: CLOSE, then DISCOVER, GET_CAPABILITIES,
+/// with negotiatedSampleRateBit updated. Only from Streaming: SUSPEND, RECONFIGURE (signal 5), START — the
+/// transport stays. If the sink refuses SUSPEND or RECONFIGURE: CLOSE, then DISCOVER (repeated up to 3 times,
+/// 500 ms apart, while the sink still lists the endpoint in use or no free sink), GET_CAPABILITIES,
 /// SET_CONFIGURATION at the new rate, OPEN, a new transport from the helper, START — no takeover, the link stays
-/// up. A reject or timeout after that point -> Failed (HBErrorSinkRejected / HBErrorTimeout). Ignored in other
-/// states, while a transaction is pending, or when sfBit is already the negotiated one.
+/// up; transportGeneration goes up. A reject or timeout after that point -> Failed (HBErrorSinkRejected /
+/// HBErrorTimeout). Ignored in other states, while a transaction is pending, or when sfBit is already the
+/// negotiated one.
 - (void)reconfigureWithSampleRateBit:(uint8_t)sfBit;
 /// YES while reconfigureWithSampleRateBit: is in progress.
 @property(readonly) BOOL reconfiguring;

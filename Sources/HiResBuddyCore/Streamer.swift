@@ -41,6 +41,8 @@ public protocol PCMSource: AnyObject {
 
 /// A source whose sample rate can change while it runs (the capture device follows the player's rate).
 public protocol RateFollowingSource: AnyObject {
+    /// The rate the source delivers now, in Hz (one of 44.1/48/88.2/96 kHz): the stream starts at it.
+    var sampleRate: Int { get }
     /// Called on the main queue with the new rate in Hz (one of 44.1/48/88.2/96 kHz).
     var onRateChange: ((Int) -> Void)? { get set }
 }
@@ -87,6 +89,20 @@ public final class Streamer {
 
     /// The transport's send backlog at the last link sample, as of the last stats report (once per second).
     public var backlogBytes: Int { stats.backlogBytes }
+
+    /// Test seam: runs between making the new-rate encoder and installing it (`reconfigure(sampleRate:)`).
+    var beforeEncoderInstall: (() -> Void)?
+
+    /// Test seam: makes the Auto controller step down now, as a write error would.
+    func forceAutoStepDown() {
+        guard let engine else { return }
+        engine.queue.sync { engine.forceAutoStepDown() }
+    }
+
+    /// What the engine's encoder and Auto controller are at (for tests).
+    var engineQualities: (encoder: LDACQuality, auto: LDACQuality?)? {
+        engine.map { e in e.queue.sync { (e.currentQuality, e.autoCurrent) } }
+    }
 
     /// The engine runs an `AutoQualityController` (for tests).
     var isAutoQualityActive: Bool { engine.map { e in e.queue.sync { e.isAutoQualityActive } } ?? false }
@@ -196,6 +212,7 @@ public final class Streamer {
             fail(StreamFailure.encoderFailed(error))
             return
         }
+        beforeEncoderInstall?()
         let bit = target.avdtpBit
         if session.negotiatedSampleRateBit != bit {
             session.reconfigure(withSampleRateBit: bit)
@@ -386,12 +403,28 @@ private final class StreamEngine: @unchecked Sendable {
     }
 
     var currentQuality: LDACQuality { encoder.quality }
+    var autoCurrent: LDACQuality? { autoQuality?.current }
+
+    /// Test seam: a write-error sample pair, so Auto steps down one level.
+    func forceAutoStepDown() {
+        guard let auto = autoQuality else { return }
+        let t = ProcessInfo.processInfo.systemUptime
+        _ = auto.observe(LinkSample(backlogBytes: 0, writeErrors: 0, backpressureTicks: 0, queuedSeconds: 0,
+                                    dropEvents: 0, at: t))
+        if let q = auto.observe(LinkSample(backlogBytes: 0, writeErrors: 1, backpressureTicks: 0, queuedSeconds: 0,
+                                           dropEvents: 0, at: t)) {
+            setQuality(q)
+        }
+    }
 
     /// A new source rate: paused until `resume(fd:)`; what is queued or pending (old rate) is dropped, the pacer is
     /// rebuilt for the new rate and the pre-roll starts over on resume. Counters and the RTP sequence carry on.
     func switchRate(encoder: any PacketEncoder, sampleRate: Int) {
         setPaused(true)
+        // The encoder was made on the main queue from a snapshot of the quality; Auto may have stepped since.
+        let wanted = autoQuality?.current ?? self.encoder.quality
         self.encoder = encoder
+        if encoder.quality != wanted { setQuality(wanted) }
         self.sampleRate = sampleRate
         earlierDropEvents += pacer.dropEvents
         pacer = Self.makePacer(sampleRate: sampleRate, samplesPerFrame: encoder.samplesPerFrame)
@@ -402,11 +435,11 @@ private final class StreamEngine: @unchecked Sendable {
         pacerStarted = false
     }
 
-    /// Back to Streaming: on a new transport fd (a reconfigure that reopened the stream) the writer and link sampler
-    /// move to it, then sending resumes.
+    /// Back to Streaming. The transport may be a new socket (a reconfigure that reopened the stream) even under the
+    /// same fd number, so it is always set up again (non-blocking, no SIGPIPE) and the link sampler rebuilt.
     func resume(fd newFD: Int32) {
-        if isRunning, newFD >= 0, newFD != fd {
-            log.info("transport moved to fd \(newFD)")
+        if isRunning, newFD >= 0 {
+            if newFD != fd { log.info("transport moved to fd \(newFD)") }
             prepare(newFD)
             sampleLink = makeLinkSampler(newFD)
             failingSince = nil
