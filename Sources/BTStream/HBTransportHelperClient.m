@@ -25,11 +25,20 @@ static const int kAcceptTimeoutMs = 15000;
     return self;
 }
 
-- (void)finish:(void (^)(int, NSInteger))completion fd:(int)fd code:(NSInteger)code {
-    dispatch_async(dispatch_get_main_queue(), ^{ completion(fd, code); });
+- (void)finish:(void (^)(int, uint16_t, NSInteger))completion fd:(int)fd mtu:(uint16_t)mtu code:(NSInteger)code {
+    dispatch_async(dispatch_get_main_queue(), ^{ completion(fd, mtu, code); });
+}
+
+- (void)finish:(void (^)(int, uint16_t, NSInteger))completion fd:(int)fd code:(NSInteger)code {
+    [self finish:completion fd:fd mtu:0 code:code];
 }
 
 - (void)openTransportForAddress:(NSString *)addr psm:(uint16_t)psm completion:(void (^)(int, NSInteger))completion {
+    [self openTransportForAddress:addr psm:psm mtuCompletion:^(int fd, uint16_t mtu, NSInteger code) { completion(fd, code); }];
+}
+
+- (void)openTransportForAddress:(NSString *)addr psm:(uint16_t)psm
+                  mtuCompletion:(void (^)(int, uint16_t, NSInteger))completion {
     [self terminate];
     atomic_store(&_cancelled, NO);
     // The per-user temporary directory (0700) rather than the world-writable /tmp; the socket itself 0600.
@@ -74,6 +83,7 @@ static const int kAcceptTimeoutMs = 15000;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         int fd = -1;
+        uint16_t mtu = 0;
         NSInteger code = -1;
         int waited = 0;
         int ready = 0;
@@ -90,7 +100,7 @@ static const int kAcceptTimeoutMs = 15000;
         }
         int c = ready > 0 ? accept(lfd, NULL, NULL) : -1;
         if (c >= 0) {
-            uint8_t msg[5];
+            uint8_t msg[7];   // status, int32 code, uint16 MTU (an older helper sends the first 5 only)
             struct iovec iov = { msg, sizeof msg };
             char cm[CMSG_SPACE(sizeof(int))];
             struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cm, .msg_controllen = sizeof cm };
@@ -101,7 +111,11 @@ static const int kAcceptTimeoutMs = 15000;
                 struct cmsghdr *h = CMSG_FIRSTHDR(&m);
                 int got = -1;
                 if (h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(h), sizeof got);
-                if (msg[0] == 1 && got >= 0) { fd = got; code = 0; }
+                if (msg[0] == 1 && got >= 0) {
+                    fd = got;
+                    code = 0;
+                    if (n >= 7) memcpy(&mtu, msg + 5, sizeof mtu);
+                }
                 else {
                     if (got >= 0) close(got);
                     code = msg[0] == 1 ? -1 : hcode;
@@ -112,7 +126,7 @@ static const int kAcceptTimeoutMs = 15000;
             NSLog(@"transport helper: no connection from helper (%s)", atomic_load(&self->_cancelled) ? "cancelled" : "timeout or helper died");
         }
         close(lfd);
-        [self finish:completion fd:fd code:code];
+        [self finish:completion fd:fd mtu:mtu code:code];
     });
 }
 

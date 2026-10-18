@@ -14,6 +14,7 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
     HBAVDTPClose = 8,
     HBAVDTPSuspend = 9,
     HBAVDTPAbort = 10,
+    HBAVDTPGetAllCapabilities = 12,     // AVDTP 1.3: like GET_CAPABILITIES, plus transport categories (Delay Reporting)
     HBAVDTPDelayReport = 13,
 };
 
@@ -89,8 +90,9 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
 + (BOOL)parseHeader:(NSData *)msg label:(nullable uint8_t *)label messageType:(nullable uint8_t *)type signal:(nullable HBAVDTPSignal *)sig;
 /// All endpoints listed in a DISCOVER response (in use or not, any role).
 + (NSArray<HBAVDTPEndpoint *> *)parseDiscover:(NSData *)rsp;
-/// Reads the media codec capability (category 7): codec type, vendor/codec IDs, and the LDAC (vendor 0x0000012D,
-/// codec 0x00AA) or aptX HD (vendor 0x000000D7, codec 0x0024) rates and channel modes.
+/// Reads a GET_CAPABILITIES or GET_ALL_CAPABILITIES answer: the media codec capability (category 7): codec type,
+/// vendor/codec IDs, and the LDAC (vendor 0x0000012D, codec 0x00AA) or aptX HD (vendor 0x000000D7, codec 0x0024)
+/// rates and channel modes; and Delay Reporting (category 8), which AVDTP 1.3 sinks list only in GET_ALL_CAPABILITIES.
 + (void)parseCapabilities:(NSData *)rsp into:(HBAVDTPEndpoint *)ep;
 /// SET_CONFIGURATION payload: [acp<<2, int<<2], media transport, media codec with `codec`'s value — e.g. aptX HD
 /// 48 kHz stereo: `04 04 01 00 07 0d 00 ff d7 00 00 00 24 00 12 00 00 00 00`.
@@ -139,8 +141,10 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
 
 /// Opens the AVDTP transport channel in a separate helper process (bluetoothd allows one channel per PSM per
 /// client session) and receives its socket over a unix socket with SCM_RIGHTS.
-/// Wire format on the unix socket, one message: [status: 1 = ok, 0 = fail][int32 code, host order], plus the fd as
-/// SCM_RIGHTS when ok. Helper stdin: "OPEN <addr> <psm>\n"; it lives until stdin reaches EOF.
+/// Wire format on the unix socket, one 7-byte message: [status: 1 = ok, 0 = fail][int32 code, host order]
+/// [uint16 MTU, host order: the channel's outgoingMTU, 0 when unknown or on failure], plus the fd as SCM_RIGHTS when
+/// ok. A 5-byte message (an older helper, no MTU) reads as MTU 0. Helper stdin: "OPEN <addr> <psm>\n"; it lives
+/// until stdin reaches EOF.
 @interface HBTransportHelperClient : NSObject
 /// Default helper: `hiresbuddy-transport` next to the main bundle's executable.
 - (instancetype)init;
@@ -148,6 +152,9 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
 /// Completion on the main queue: fd >= 0 and code 0 on success; fd -1 and the helper's code on failure
 /// (-1 when the helper died, timed out after 15 s, was terminated, or could not be started).
 - (void)openTransportForAddress:(NSString *)addr psm:(uint16_t)psm completion:(void (^)(int fd, NSInteger code))completion;
+/// The same, with the channel's outgoing MTU as the helper read it (0 when unknown or on failure).
+- (void)openTransportForAddress:(NSString *)addr psm:(uint16_t)psm
+                  mtuCompletion:(void (^)(int fd, uint16_t mtu, NSInteger code))completion;
 /// The unix socket the helper connects to: in NSTemporaryDirectory() (per-user, 0700), mode 0600. nil when none.
 @property(readonly, copy, nullable) NSString *socketPath;
 /// Kills the helper (closing its channel) and removes the socket path. Safe to call repeatedly.
@@ -191,6 +198,9 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// For tests: the signaling channel is already open (no takeover, no device), and `provider` stands in for the
 /// helper — it is called after OPEN is accepted and must call its argument (on the main queue) with an fd, or -1.
 - (instancetype)initWithSignalingChannel:(nullable HBL2CAPChannel *)sig transportProvider:(void (^)(void (^)(int fd)))provider;
+/// The same, with a provider that also hands over the transport's outgoing MTU (0 = unknown).
+- (instancetype)initWithSignalingChannel:(nullable HBL2CAPChannel *)sig
+                    mtuTransportProvider:(void (^)(void (^)(int fd, uint16_t mtu)))provider;
 /// For tests: no device (treated as connected); `opener` stands in for opening the signaling PSM and may call its
 /// argument (on the main queue) with a channel, or nil and an error code — or never, to simulate a lost callback.
 - (instancetype)initWithSignalingOpener:(void (^)(void (^)(HBL2CAPChannel * _Nullable ch, NSInteger code)))opener
@@ -202,7 +212,8 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// transport; the fd differs after that fallback — re-read it on Streaming). Owned by the session: on Failed/Closed it stays open until the
 /// delegate callback returns and is closed right after — stop writing to it inside that callback.
 @property(readonly) int transportFD;
-/// 0 when unknown (the helper hands over a bare fd).
+/// The transport channel's outgoing MTU as the helper read it with the fd (bytes per media packet, RTP header
+/// included); 0 when unknown (an old helper, a test provider) and while there is no transport.
 @property(readonly) uint16_t transportMTU;
 /// Bumped each time a transport is handed over (setup, a reconfigure's reopen): a new socket even when the fd
 /// number is reused.
@@ -223,9 +234,12 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// Free (not in-use) sink endpoints the last DISCOVER returned; 0 before DISCOVER. With HBErrorNoHiResCodec: 0 means
 /// every endpoint was in use (says nothing about LDAC); > 0 with discoveredLDACRates == 0 means none has LDAC.
 @property(readonly) NSUInteger discoveredSinkCount;
-/// YES once every free sink endpoint of the last DISCOVER answered GET_CAPABILITIES (the session asks them all
-/// before SET_CONFIGURATION, then configures the first that fits): discoveredCapabilities is then the headphones'
-/// whole offer. NO before, and again from each new DISCOVER (a renegotiation) until its sweep is done.
+/// YES once every free sink endpoint of the last DISCOVER answered GET_ALL_CAPABILITIES or GET_CAPABILITIES (the
+/// session asks them all before SET_CONFIGURATION, then configures the first that fits): discoveredCapabilities is
+/// then the headphones' whole offer. NO before, again from each new DISCOVER (a renegotiation) until its sweep is
+/// done, and after a sweep in which an endpoint refused both queries or did not answer in time (it is skipped as
+/// unknown; the session still configures a fitting endpoint, else fails — HBErrorTimeout when an endpoint did not
+/// answer, HBErrorNoHiResCodec otherwise).
 @property(readonly) BOOL discoveryComplete;
 /// YES once this session dropped macOS's link (closeConnection in the takeover); never for the test inits. A failure
 /// before that (e.g. HBErrorPrivateAPIUnavailable) leaves the headphones with macOS: there is nothing to wait for.
@@ -252,9 +266,11 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 @property NSTimeInterval transactionTimeout;
 /// Deadline for one signaling-channel open (default 3 s); no callback by then counts as a failed attempt.
 @property NSTimeInterval signalingOpenTimeout;
-/// Spike knob (default 0 = off): when > 0 and this session took over macOS's link, AVDTP START is sent this many
-/// seconds after the transport is ready instead of at once, so bluetoothd's own A2DP retry (rejected by the sink
-/// ~10 s after the takeover) lands in silence. The state stays Configured meanwhile; a stop cancels the START.
+/// Spike knob (default 0 = off): when > 0 and this session took over macOS's link, AVDTP START of the session's
+/// first transport is sent this many seconds after that transport is ready instead of at once, so bluetoothd's own
+/// A2DP retry (rejected by the sink ~10 s after the takeover) lands in silence. The state stays Configured
+/// meanwhile; a stop cancels the START. Never again in the same session: a rate reconfigure's or codec switch's
+/// new transport, or a negotiation retry, starts at once.
 @property NSTimeInterval startDelayAfterTakeover;
 /// Pause between failed signaling-open attempts (default 1 s).
 @property NSTimeInterval openRetryInterval;
@@ -272,8 +288,10 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// signaling-open attempts (up to maxOpenAttempts, openRetryInterval apart): when the baseband link is down,
 /// openConnection and wait for it (connectionComplete or isConnected, at most 10 s); then open PSM 0x19 with a
 /// signalingOpenTimeout deadline (a channel arriving after its deadline is closed). Then DISCOVER,
-/// GET_CAPABILITIES on every free sink endpoint (each endpoint's codec is logged), SET_CONFIGURATION with `codec` at
-/// sfBit on the first that offers it in its channel mode, OPEN, transport, START.
+/// GET_ALL_CAPABILITIES (GET_CAPABILITIES when refused) on every free sink endpoint (each endpoint's codec is
+/// logged; see discoveryComplete for one that answers neither), SET_CONFIGURATION with `codec` at sfBit on the
+/// first that offers it in its channel mode — with Delay Reporting when the endpoint lists it; refused, it is sent
+/// once more without — OPEN, transport, START.
 /// A reject of the last three restarts the negotiation (see negotiationRetryInterval). Only from Idle.
 - (void)startWithCodec:(HBCodecConfig *)codec sampleRateBit:(uint8_t)sfBit;
 /// LDAC stereo: startWithCodec:HBCodecConfig.ldac sampleRateBit:sfBit.
@@ -283,8 +301,9 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 - (void)resume;
 /// Switches the running stream (same codec) to another sample-rate bit; the delegate sees Suspended, then Streaming
 /// again with negotiatedSampleRateBit/negotiatedCodec updated. A rate the codec cannot run at (aptX HD: 88.2/96 kHz)
-/// is ignored (logged). Only from Streaming: SUSPEND, RECONFIGURE (signal 5), START — the
-/// transport stays. If the sink refuses SUSPEND or RECONFIGURE: CLOSE, then DISCOVER (repeated up to 3 times,
+/// is ignored (logged). Only from Streaming. LDAC: SUSPEND, RECONFIGURE (signal 5), START — the
+/// transport stays. aptX HD (RECONFIGURE not assumed to work): the reopen path below straight away — the delegate
+/// sees Suspended, then CLOSE … START on a new transport. If the sink refuses SUSPEND or RECONFIGURE: CLOSE, then DISCOVER (repeated up to 3 times,
 /// 500 ms apart, while the sink still lists the endpoint in use or no free sink), GET_CAPABILITIES,
 /// SET_CONFIGURATION at the new rate, OPEN, a new transport from the helper, START — no takeover, the link stays
 /// up; transportGeneration goes up. A reject or timeout after that point -> Failed (HBErrorSinkRejected /

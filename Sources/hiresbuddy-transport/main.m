@@ -10,13 +10,15 @@
 
 static HBL2CAPChannel *gChannel;   // keeps the channel (and its peer) alive for the helper's whole life
 
-static void sendResult(const char *sockPath, int fd, int32_t code) {
+/// One message: [status][int32 code][uint16 MTU] (+ the fd as SCM_RIGHTS when ok); see HBTransportHelperClient.
+static void sendResult(const char *sockPath, int fd, int32_t code, uint16_t mtu) {
     int c = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un a = { .sun_family = AF_UNIX };
     strlcpy(a.sun_path, sockPath, sizeof a.sun_path);
     if (c < 0 || connect(c, (struct sockaddr *)&a, sizeof a)) { perror("connect"); exit(6); }
-    uint8_t msg[5] = { fd >= 0 ? 1 : 0 };
+    uint8_t msg[7] = { fd >= 0 ? 1 : 0 };
     memcpy(msg + 1, &code, sizeof code);
+    memcpy(msg + 5, &mtu, sizeof mtu);
     struct iovec iov = { msg, sizeof msg };
     char cm[CMSG_SPACE(sizeof(int))] = {0};
     struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1 };
@@ -41,23 +43,23 @@ int main(int argc, char **argv) {
             char addr[64]; char psmText[16];
             if (sscanf(line, "OPEN %63s %15s", addr, psmText) != 2) {
                 NSLog(@"[helper] bad command: %s", line);
-                sendResult(sockPath, -1, -2);
+                sendResult(sockPath, -1, -2, 0);
                 exit(2);
             }
             uint16_t psm = (uint16_t)strtoul(psmText, NULL, 0);   // base 0: decimal or 0x-hex
             NSString *address = @(addr);
             dispatch_async(dispatch_get_main_queue(), ^{
                 IOBluetoothDevice *dev = [IOBluetoothDevice deviceWithAddressString:address];
-                if (!dev) { NSLog(@"[helper] no device %@", address); sendResult(sockPath, -1, -3); exit(2); }
+                if (!dev) { NSLog(@"[helper] no device %@", address); sendResult(sockPath, -1, -3, 0); exit(2); }
                 [HBL2CAPChannel openPSM:psm onDevice:dev completion:^(HBL2CAPChannel *ch, NSInteger code) {
                     if (!ch) {
                         NSLog(@"[helper] open PSM 0x%x failed, code %ld", psm, (long)code);
-                        sendResult(sockPath, -1, (int32_t)code);
+                        sendResult(sockPath, -1, (int32_t)code, 0);
                         exit(2);
                     }
                     gChannel = ch;
-                    sendResult(sockPath, ch.socketFD, 0);
-                    NSLog(@"[helper] PSM 0x%x open, fd %d handed over", psm, ch.socketFD);
+                    sendResult(sockPath, ch.socketFD, 0, ch.outgoingMTU);
+                    NSLog(@"[helper] PSM 0x%x open, fd %d (outgoing MTU %u) handed over", psm, ch.socketFD, ch.outgoingMTU);
                 }];
             });
             while (fgets(line, sizeof line, stdin)) {}

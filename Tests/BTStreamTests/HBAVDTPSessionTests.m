@@ -95,14 +95,14 @@ static uint8_t SignalOf(NSData *msg) { return msg.length > 1 ? ((const uint8_t *
 // sink endpoints (seid 1–3: SBC, AAC, LDAC); without, all six of the capture (seid 3–6 answering SBC).
 - (void)replyDiscoverAndCaps:(BOOL)withLDAC {
     [_fake reply:withLDAC ? HEX(@"12 01 04 08 08 08 0c 08") : HEX(@"12 01 04 08 08 08 0c 08 10 08 14 08 18 08")];
-    XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPGetCapabilities);
-    [_fake reply:HEX(@"22 02 01 00 07 06 00 00 ff ff 02 35")];
-    [_fake reply:HEX(@"32 02 01 00 07 08 00 02 c0 01 8c 84 e2 00 04 02 02 00")];
+    XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPGetAllCapabilities);
+    [_fake reply:HEX(@"22 0c 01 00 07 06 00 00 ff ff 02 35")];
+    [_fake reply:HEX(@"32 0c 01 00 07 08 00 02 c0 01 8c 84 e2 00 04 02 02 00")];
     if (withLDAC) {
-        [_fake reply:HEX(@"42 02 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00")];
+        [_fake reply:HEX(@"42 0c 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00")];
     } else {
         for (NSString *label in @[ @"4", @"5", @"6", @"7" ])   // endpoints 3..6: SBC only
-            [_fake reply:HEX([label stringByAppendingString:@"2 02 01 00 07 06 00 00 ff ff 02 35"])];
+            [_fake reply:HEX([label stringByAppendingString:@"2 0c 01 00 07 06 00 00 ff ff 02 35"])];
     }
 }
 
@@ -208,9 +208,9 @@ static uint8_t SignalOf(NSData *msg) { return msg.length > 1 ? ((const uint8_t *
 - (void)testDelayReportingIsConfiguredWhenTheEndpointOffersIt {
     [_session startWithSampleRateBit:0x10];
     [_fake reply:HEX(@"12 01 04 08 08 08 0c 08")];
-    [_fake reply:HEX(@"22 02 01 00 07 06 00 00 ff ff 02 35 08 00")];   // SBC with delay reporting: not chosen
-    [_fake reply:HEX(@"32 02 01 00 07 08 00 02 c0 01 8c 84 e2 00 04 02 02 00")];
-    [_fake reply:HEX(@"42 02 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00 08 00")];
+    [_fake reply:HEX(@"22 0c 01 00 07 06 00 00 ff ff 02 35 08 00")];   // SBC with delay reporting: not chosen
+    [_fake reply:HEX(@"32 0c 01 00 07 08 00 02 c0 01 8c 84 e2 00 04 02 02 00")];
+    [_fake reply:HEX(@"42 0c 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00 08 00")];
     NSData *conf = _fake.sent.lastObject;
     XCTAssertEqual(SignalOf(conf), HBAVDTPSetConfiguration);
     HBCodecConfig *ldac = [HBCodecConfig ldacWithSampleRateBit:0x10 channelModeBit:0x01];
@@ -281,7 +281,7 @@ static uint8_t SignalOf(NSData *msg) { return msg.length > 1 ? ((const uint8_t *
     XCTAssertEqual(_session.state, HBSessionConnecting);
     XCTAssertNil(_recorder.lastError);
     [_fake reply:HEX(@"12 01 04 08 08 08")];
-    XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPGetCapabilities);
+    XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPGetAllCapabilities);
 }
 
 - (void)testStopInsideConnectingCallbackHaltsSetup {
@@ -449,7 +449,7 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
 - (void)negotiateUpToOpenOn:(HBFakeSignalingChannel *)ch {
     XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPDiscover);
     Answer(ch, 2, @"0c 08");                                         // one free sink, seid 3
-    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPGetCapabilities);
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPGetAllCapabilities);
     Answer(ch, 2, @"01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00");
     XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPSetConfiguration);
     Answer(ch, 2, @"");
@@ -671,11 +671,11 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
     [_session startWithCodec:HBCodecConfig.aptxHD sampleRateBit:0x10];
     XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPDiscover);
     [_fake reply:HEX(@"12 01 04 08 08 08 0c 08 10 08")];
-    [_fake reply:HEX(@"22 02 01 00 07 06 00 00 ff ff 02 35")];
-    [_fake reply:HEX(@"32 02 01 00 07 08 00 02 c0 01 8c 84 e2 00 04 02 02 00")];
-    [_fake reply:HEX(@"42 02 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00")];   // LDAC: not asked for
-    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"50 02 10"), @"LDAC skipped, next endpoint queried");
-    [_fake reply:HEX(@"52 02 01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00")];
+    [_fake reply:HEX(@"22 0c 01 00 07 06 00 00 ff ff 02 35")];
+    [_fake reply:HEX(@"32 0c 01 00 07 08 00 02 c0 01 8c 84 e2 00 04 02 02 00")];
+    [_fake reply:HEX(@"42 0c 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00")];   // LDAC: not asked for
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"50 0c 10"), @"LDAC skipped, next endpoint queried");
+    [_fake reply:HEX(@"52 0c 01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00")];
     XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"60 03 10 04 01 00 07 0d 00 ff d7 00 00 00 24 00 12 00 00 00 00"));
     [_fake reply:HEX(@"62 03")];
     XCTAssertEqual(_session.state, HBSessionConfigured);
@@ -713,21 +713,49 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
     XCTAssertEqual(_session.discoveredAptXHDRates, 0);
 }
 
-- (void)testAptXHDReconfigureCarriesTheAptXHDCodec {
-    [self driveAptXHDToStreaming];
-    [_session reconfigureWithSampleRateBit:0x04];       // 96 kHz: aptX HD cannot, ignored
-    XCTAssertFalse(_session.reconfiguring);
-    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"80 07 10"));
-    [_session reconfigureWithSampleRateBit:0x20];
-    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"90 09 10"));
-    [_fake reply:HEX(@"92 09")];
-    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"a0 05 10 07 0d 00 ff d7 00 00 00 24 00 22 00 00 00 00"));
-    [_fake reply:HEX(@"a2 05")];
-    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"b0 07 10"));
-    [_fake reply:HEX(@"b2 07")];
-    XCTAssertEqual(_session.state, HBSessionStreaming);
-    XCTAssertEqual(_session.negotiatedSampleRateBit, 0x20);
-    XCTAssertTrue(_session.negotiatedCodec.isAptXHD);
+- (void)testAptXHDRateChangeClosesAndReopens {
+    // aptX HD never uses RECONFIGURE (not assumed to work): the stream is closed and set up again at the new rate.
+    NSMutableArray<NSNumber *> *peers = [NSMutableArray array], *provided = [NSMutableArray array];
+    HBFakeSignalingChannel *ch = [self newFakeChannelKeepingPeerIn:peers];
+    HBAVDTPSession *s = [self sessionOn:ch provided:provided peers:peers];
+    HBSessionRecorder *rec = [HBSessionRecorder new];
+    s.delegate = rec;
+    [s startWithCodec:HBCodecConfig.aptxHD sampleRateBit:0x10];
+    Answer(ch, 2, @"10 08");                                          // one free sink, seid 4: aptX HD
+    Answer(ch, 2, @"01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00");
+    Answer(ch, 2, @"");                                               // SET_CONFIGURATION
+    Answer(ch, 2, @"");                                               // OPEN → transport #1 → START
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+    NSUInteger sent = ch.sent.count;
+    [s reconfigureWithSampleRateBit:0x04];                            // 96 kHz: aptX HD cannot, ignored
+    XCTAssertFalse(s.reconfiguring);
+    XCTAssertEqual(ch.sent.count, sent);
+
+    [s reconfigureWithSampleRateBit:0x20];
+    XCTAssertTrue(s.reconfiguring);
+    XCTAssertEqual(s.state, HBSessionSuspended, @"the delegate pauses its sender");
+    XCTAssertEqualObjects([ch.sent.lastObject subdataWithRange:NSMakeRange(1, 2)], HEX(@"08 10"), @"CLOSE, no SUSPEND");
+    Answer(ch, 2, @"");
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPDiscover);
+    Answer(ch, 2, @"10 08");
+    Answer(ch, 2, @"01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00");
+    NSData *conf = ch.sent.lastObject;
+    XCTAssertEqualObjects([conf subdataWithRange:NSMakeRange(1, conf.length - 1)],
+                          HEX(@"03 10 04 01 00 07 0d 00 ff d7 00 00 00 24 00 22 00 00 00 00"), @"44.1 kHz");
+    Answer(ch, 2, @"");
+    Answer(ch, 2, @"");                                               // OPEN → transport #2 → START
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+    XCTAssertEqual(s.negotiatedSampleRateBit, 0x20);
+    XCTAssertTrue(s.negotiatedCodec.isAptXHD);
+    XCTAssertEqual(provided.count, 2u, @"a new transport");
+    for (NSData *d in ch.sent) XCTAssertNotEqual(SignalOf(d), HBAVDTPReconfigure, @"no RECONFIGURE for aptX HD");
+    XCTAssertNil(rec.lastError);
+    XCTAssertEqualObjects(rec.states, (@[ @(HBSessionConnecting), @(HBSessionConfigured), @(HBSessionStreaming),
+                                          @(HBSessionSuspended), @(HBSessionStreaming) ]));
+    s = nil;
+    for (NSNumber *fd in peers) close(fd.intValue);
 }
 
 - (void)testReconfigureToTheSameRateDoesNothing {
@@ -900,7 +928,7 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
     XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPDiscover);
     Answer(ch, 2, @"0c 08 10 08");                                    // free sinks: seid 3 (LDAC), seid 4 (aptX HD)
     Answer(ch, 2, @"01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00");
-    XCTAssertEqualObjects([ch.sent.lastObject subdataWithRange:NSMakeRange(1, 2)], HEX(@"02 10"), @"LDAC skipped");
+    XCTAssertEqualObjects([ch.sent.lastObject subdataWithRange:NSMakeRange(1, 2)], HEX(@"0c 10"), @"LDAC skipped");
     Answer(ch, 2, @"01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00");
     NSData *conf = ch.sent.lastObject;
     XCTAssertEqual(SignalOf(conf), HBAVDTPSetConfiguration);
@@ -952,11 +980,11 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
     // LDAC on the first endpoint, aptX HD on the second: both are asked before SET_CONFIGURATION picks the LDAC one.
     [_session startWithSampleRateBit:0x10];
     [_fake reply:HEX(@"12 01 04 08 08 08")];                          // free sinks seid 1, 2
-    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"20 02 04"));
-    [_fake reply:HEX(@"22 02 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00")];   // LDAC fits …
-    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"30 02 08"), @"… but the next endpoint is still asked");
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"20 0c 04"));
+    [_fake reply:HEX(@"22 0c 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00")];   // LDAC fits …
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"30 0c 08"), @"… but the next endpoint is still asked");
     XCTAssertFalse(_session.discoveryComplete);
-    [_fake reply:HEX(@"32 02 01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00")];
+    [_fake reply:HEX(@"32 0c 01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00")];
     XCTAssertTrue(_session.discoveryComplete);
     NSData *conf = _fake.sent.lastObject;
     XCTAssertEqual(SignalOf(conf), HBAVDTPSetConfiguration);
@@ -979,6 +1007,253 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
     [_session reconfigureWithSampleRateBit:0x04];
     XCTAssertEqual(_fake.sent.count, sent);
     XCTAssertFalse(_session.reconfiguring);
+}
+
+#pragma mark - The XM4's real six endpoints
+
+/// DISCOVER answer of the WH-1000XM4: six free sink endpoints, seid 1–6.
+static NSString *const kXM4Discover = @"04 08 08 08 0c 08 10 08 14 08 18 08";
+
+/// The XM4's capabilities per seid: 1 SBC, 2 AAC, 3 LDAC, 4–6 SBC; each also lists media transport and content
+/// protection (`04 02 02 00`).
+static NSString *XM4Caps(uint8_t seid) {
+    NSString *codec = seid == 2 ? @"07 08 00 02 c0 01 8c 84 e2 00"
+                    : seid == 3 ? @"07 0a 00 ff 2d 01 00 00 aa 00 3c 07"
+                                : @"07 06 00 00 3f ff 02 35";
+    return [NSString stringWithFormat:@"01 00 %@ 04 02 02 00", codec];
+}
+
+static BOOL IsCapabilityQuery(NSData *d) {
+    return SignalOf(d) == HBAVDTPGetAllCapabilities || SignalOf(d) == HBAVDTPGetCapabilities;
+}
+
+/// Plays the XM4 through a capability sweep: answers every query with its endpoint's capabilities, except the
+/// seids in `reject` (both queries rejected, BAD_ACP_SEID 0x12) and `silent` (never answered: the test waits for the
+/// session's deadline). Returns the queries as "<signal>:<seid>".
+- (NSArray<NSString *> *)answerXM4SweepOn:(HBFakeSignalingChannel *)ch session:(HBAVDTPSession *)s
+                                   reject:(NSSet<NSNumber *> *)reject silent:(NSSet<NSNumber *> *)silent {
+    NSMutableArray<NSString *> *asked = [NSMutableArray array];
+    for (int guard = 0; guard < 30 && IsCapabilityQuery(ch.sent.lastObject) && s.state != HBSessionFailed; guard++) {
+        NSData *q = ch.sent.lastObject;
+        uint8_t seid = ((const uint8_t *)q.bytes)[2] >> 2;
+        [asked addObject:[NSString stringWithFormat:@"%d:%d", SignalOf(q), seid]];
+        if ([silent containsObject:@(seid)]) {
+            NSUInteger n = ch.sent.count;
+            [self spinUntil:^BOOL { return ch.sent.count > n || s.state == HBSessionFailed; } timeout:2];
+        } else if ([reject containsObject:@(seid)]) {
+            Answer(ch, 3, @"12");
+        } else {
+            Answer(ch, 2, XM4Caps(seid));
+        }
+    }
+    return asked;
+}
+
+- (void)testXM4SixEndpointSweepConfiguresTheLDACEndpoint {
+    [_session startWithSampleRateBit:0x10];
+    Answer(_fake, 2, kXM4Discover);
+    NSArray *asked = [self answerXM4SweepOn:_fake session:_session reject:[NSSet set] silent:[NSSet set]];
+    XCTAssertEqualObjects(asked, (@[ @"12:1", @"12:2", @"12:3", @"12:4", @"12:5", @"12:6" ]),
+                          @"GET_ALL_CAPABILITIES on all six before configuring");
+    XCTAssertTrue(_session.discoveryComplete);
+    XCTAssertEqual(_session.discoveredSinkCount, 6u);
+    NSData *conf = _fake.sent.lastObject;
+    XCTAssertEqual(SignalOf(conf), HBAVDTPSetConfiguration);
+    XCTAssertEqualObjects([conf subdataWithRange:NSMakeRange(2, conf.length - 2)],
+                          [HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 ldacSampleRateBit:0x10 channelModeBit:0x01],
+                          @"seid 3, no Delay Reporting (the XM4 lists none)");
+    Answer(_fake, 2, @"");
+    XCTAssertEqualObjects([_fake.sent.lastObject subdataWithRange:NSMakeRange(1, 2)], HEX(@"06 0c"), @"OPEN seid 3");
+    Answer(_fake, 2, @"");
+    Answer(_fake, 2, @"");
+    XCTAssertEqual(_session.state, HBSessionStreaming);
+    XCTAssertEqualObjects(_session.discoveredCapabilities, (@{ @"ldacRates": @0x3c, @"aptxHDRates": @0, @"aptxHDChannels": @0 }));
+}
+
+- (void)testRejectedEndpointDuringTheSweepDoesNotFailTheStart {
+    NSMutableArray<NSString *> *logged = [NSMutableArray array];
+    _session.logHandler = ^(NSString *m) { [logged addObject:m]; };
+    [_session startWithSampleRateBit:0x10];
+    Answer(_fake, 2, kXM4Discover);
+    NSArray *asked = [self answerXM4SweepOn:_fake session:_session reject:[NSSet setWithObject:@5] silent:[NSSet set]];
+    XCTAssertEqualObjects(asked, (@[ @"12:1", @"12:2", @"12:3", @"12:4", @"12:5", @"2:5", @"12:6" ]),
+                          @"seid 5 refuses GET_ALL_CAPABILITIES, then GET_CAPABILITIES; the sweep goes on");
+    XCTAssertFalse(_session.discoveryComplete, @"seid 5 is unknown: not the headphones' whole offer");
+    XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPSetConfiguration, @"the LDAC endpoint is still configured");
+    XCTAssertEqual(((const uint8_t *)_fake.sent.lastObject.bytes)[2] >> 2, 3);
+    Answer(_fake, 2, @"");
+    Answer(_fake, 2, @"");
+    Answer(_fake, 2, @"");
+    XCTAssertEqual(_session.state, HBSessionStreaming);
+    XCTAssertNil(_recorder.lastError);
+    NSPredicate *unknown = [NSPredicate predicateWithFormat:@"SELF CONTAINS 'seid=5: capabilities unknown'"];
+    XCTAssertEqual([logged filteredArrayUsingPredicate:unknown].count, 1u);
+}
+
+- (void)testUnansweredEndpointDuringTheSweepIsSkipped {
+    _session.transactionTimeout = 0.05;
+    [_session startWithSampleRateBit:0x10];
+    Answer(_fake, 2, kXM4Discover);
+    NSArray *asked = [self answerXM4SweepOn:_fake session:_session reject:[NSSet set] silent:[NSSet setWithObject:@1]];
+    XCTAssertEqualObjects(asked, (@[ @"12:1", @"12:2", @"12:3", @"12:4", @"12:5", @"12:6" ]),
+                          @"no answer: skipped at its deadline, no second query");
+    XCTAssertFalse(_session.discoveryComplete);
+    XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPSetConfiguration);
+    XCTAssertNotEqual(_session.state, HBSessionFailed);
+}
+
+- (void)testSweepWithoutAFitAfterATimeoutFailsAsATimeout {
+    _session.transactionTimeout = 0.05;
+    [_session startWithCodec:HBCodecConfig.aptxHD sampleRateBit:0x10];
+    Answer(_fake, 2, kXM4Discover);
+    [self answerXM4SweepOn:_fake session:_session reject:[NSSet set] silent:[NSSet setWithObject:@4]];
+    XCTAssertEqual(_session.state, HBSessionFailed);
+    XCTAssertEqual(_recorder.lastError.code, HBErrorTimeout, @"not a 'no aptX HD' verdict: seid 4 never answered");
+    XCTAssertFalse(_session.discoveryComplete);
+}
+
+- (void)testXM4ReopenSweepsAllSixEndpointsAgain {
+    NSMutableArray<NSNumber *> *peers = [NSMutableArray array], *provided = [NSMutableArray array];
+    HBFakeSignalingChannel *ch = [self newFakeChannelKeepingPeerIn:peers];
+    HBAVDTPSession *s = [self sessionOn:ch provided:provided peers:peers];
+    HBSessionRecorder *rec = [HBSessionRecorder new];
+    s.delegate = rec;
+    [s startWithSampleRateBit:0x10];
+    Answer(ch, 2, kXM4Discover);
+    [self answerXM4SweepOn:ch session:s reject:[NSSet set] silent:[NSSet set]];
+    Answer(ch, 2, @"");                                               // SET_CONFIGURATION seid 3
+    Answer(ch, 2, @"");                                               // OPEN → transport #1 → START
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+
+    [s reconfigureWithSampleRateBit:0x04];
+    Answer(ch, 2, @"");                                               // SUSPEND
+    Answer(ch, 3, @"07 29");                                          // RECONFIGURE rejected → CLOSE
+    Answer(ch, 2, @"");
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPDiscover);
+    Answer(ch, 2, kXM4Discover);
+    XCTAssertFalse(s.discoveryComplete, @"a new sweep");
+    NSArray *asked = [self answerXM4SweepOn:ch session:s reject:[NSSet set] silent:[NSSet set]];
+    XCTAssertEqual(asked.count, 6u);
+    XCTAssertTrue(s.discoveryComplete);
+    NSData *conf = ch.sent.lastObject;
+    XCTAssertEqualObjects([conf subdataWithRange:NSMakeRange(2, conf.length - 2)],
+                          [HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 ldacSampleRateBit:0x04 channelModeBit:0x01]);
+    Answer(ch, 2, @"");
+    Answer(ch, 2, @"");                                               // OPEN → transport #2 → START
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+    XCTAssertEqual(s.negotiatedSampleRateBit, 0x04);
+    XCTAssertEqual(provided.count, 2u);
+    XCTAssertNil(rec.lastError);
+    s = nil;
+    for (NSNumber *fd in peers) close(fd.intValue);
+}
+
+#pragma mark - Delay Reporting negotiation
+
+- (void)testGetAllCapabilitiesRefusedFallsBackToGetCapabilities {
+    [_session startWithSampleRateBit:0x10];
+    [_fake reply:HEX(@"12 01 0c 08")];                                // one free sink, seid 3
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"20 0c 0c"), @"GET_ALL_CAPABILITIES first");
+    [_fake reply:HEX(@"21 0c")];                                      // general reject (AVDTP < 1.3)
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"30 02 0c"), @"then GET_CAPABILITIES for that endpoint");
+    [_fake reply:HEX(@"32 02 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 08 00")];   // category 8 from GET_CAPABILITIES
+    XCTAssertTrue(_session.discoveryComplete);
+    NSData *conf = _fake.sent.lastObject;
+    HBCodecConfig *ldac = [HBCodecConfig ldacWithSampleRateBit:0x10 channelModeBit:0x01];
+    XCTAssertEqualObjects([conf subdataWithRange:NSMakeRange(2, conf.length - 2)],
+                          [HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 codec:ldac delayReporting:YES]);
+}
+
+- (void)testDelayReportingFromGetAllCapabilitiesIsConfigured {
+    [_session startWithSampleRateBit:0x10];
+    [_fake reply:HEX(@"12 01 0c 08")];
+    [_fake reply:HEX(@"22 0c 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 08 00")];
+    NSData *conf = _fake.sent.lastObject;
+    XCTAssertEqual(SignalOf(conf), HBAVDTPSetConfiguration);
+    XCTAssertEqualObjects([conf subdataWithRange:NSMakeRange(conf.length - 2, 2)], HEX(@"08 00"));
+    [_fake reply:HEX(@"32 03")];
+    XCTAssertTrue(_session.delayReportingConfigured);
+}
+
+- (void)testSetConfigurationWithDelayReportingRejectedIsRetriedWithout {
+    [_session startWithSampleRateBit:0x10];
+    [_fake reply:HEX(@"12 01 0c 08")];
+    [_fake reply:HEX(@"22 0c 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 08 00")];
+    HBCodecConfig *ldac = [HBCodecConfig ldacWithSampleRateBit:0x10 channelModeBit:0x01];
+    XCTAssertEqualObjects([_fake.sent.lastObject subdataWithRange:NSMakeRange(2, _fake.sent.lastObject.length - 2)],
+                          [HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 codec:ldac delayReporting:YES]);
+    [_fake reply:HEX(@"33 03 08 29")];                                // refused (category 8, UNSUPPORTED_CONFIGURATION)
+    XCTAssertNotEqual(_session.state, HBSessionFailed, @"no failure: the test init cannot restart the negotiation");
+    NSData *again = _fake.sent.lastObject;
+    XCTAssertEqual(SignalOf(again), HBAVDTPSetConfiguration);
+    XCTAssertEqualObjects([again subdataWithRange:NSMakeRange(2, again.length - 2)],
+                          [HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 codec:ldac delayReporting:NO],
+                          @"once more without Delay Reporting");
+    [_fake reply:HEX(@"43 03 31")];                                   // refused again: the usual handling (fail here)
+    XCTAssertEqual(_session.state, HBSessionFailed);
+    XCTAssertEqual(_recorder.lastError.code, HBErrorSinkRejected);
+}
+
+- (void)testSetConfigurationWithoutDelayReportingRejectedIsNotRetriedThatWay {
+    [_session startWithSampleRateBit:0x10];
+    [self replyDiscoverAndCaps:YES];                                  // the XM4: no Delay Reporting
+    [_fake reply:HEX(@"53 03 31")];
+    XCTAssertEqual(_session.state, HBSessionFailed);
+}
+
+#pragma mark - START delay: first transport only
+
+- (void)testStartDelayAppliesOnlyToTheFirstTransport {
+    NSMutableArray<NSNumber *> *peers = [NSMutableArray array], *provided = [NSMutableArray array];
+    HBFakeSignalingChannel *ch = [self newFakeChannelKeepingPeerIn:peers];
+    HBAVDTPSession *s = [self sessionOn:ch provided:provided peers:peers];
+    s.startDelayAfterTakeover = 0.2;
+    [s setValue:@YES forKey:@"tookOver"];
+    s.restoreHook = ^{};
+    [s startWithSampleRateBit:0x10];
+    [self negotiateUpToOpenOn:ch];
+    Answer(ch, 2, @"");                                               // OPEN → transport #1: START waits
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPOpen);
+    [self spinUntil:^BOOL { return SignalOf(ch.sent.lastObject) == HBAVDTPStart; } timeout:2];
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+
+    [s switchToCodec:HBCodecConfig.aptxHD sampleRateBit:0x10];        // CLOSE and reopen on the same link
+    Answer(ch, 2, @"");                                               // CLOSE
+    Answer(ch, 2, @"10 08");
+    Answer(ch, 2, @"01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00");
+    Answer(ch, 2, @"");                                               // SET_CONFIGURATION
+    Answer(ch, 2, @"");                                               // OPEN → transport #2
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPStart, @"START at once on a reopen");
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+    XCTAssertEqual(provided.count, 2u);
+    s = nil;
+    for (NSNumber *fd in peers) close(fd.intValue);
+}
+
+#pragma mark - Transport MTU
+
+- (void)testTransportMTUComesWithTheTransport {
+    NSMutableArray<NSNumber *> *peers = [NSMutableArray array];
+    HBFakeSignalingChannel *ch = [self newFakeChannelKeepingPeerIn:peers];
+    HBAVDTPSession *s = [[HBAVDTPSession alloc] initWithSignalingChannel:ch mtuTransportProvider:^(void (^done)(int, uint16_t)) {
+        int tv[2];
+        socketpair(AF_UNIX, SOCK_STREAM, 0, tv);
+        [peers addObject:@(tv[1])];
+        done(tv[0], 672);
+    }];
+    XCTAssertEqual(s.transportMTU, 0);
+    [s startWithSampleRateBit:0x10];
+    [self negotiateUpToOpenOn:ch];
+    Answer(ch, 2, @"");
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+    XCTAssertEqual(s.transportMTU, 672);
+    s = nil;
+    for (NSNumber *fd in peers) close(fd.intValue);
 }
 
 @end

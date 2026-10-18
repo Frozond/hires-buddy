@@ -61,7 +61,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 @implementation HBAVDTPSession {
     IOBluetoothDevice *_dev;                    // nil for the test init
     HBTransportHelperClient *_helper;
-    void (^_transportProvider)(void (^)(int fd));
+    void (^_transportProvider)(void (^)(int fd, uint16_t mtu));
     void (^_signalingOpener)(void (^)(HBL2CAPChannel *ch, NSInteger code));   // openPSM stand-in (test init)
     HBL2CAPChannel *_sig;
     uint8_t _label;
@@ -73,6 +73,10 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     BOOL _fitDelayReporting;                    // that endpoint offers Delay Reporting
     BOOL _requestedDelayReporting;              // the SET_CONFIGURATION in flight includes it
     BOOL _discoveryComplete;                    // every free sink of the last DISCOVER answered GET_CAPABILITIES
+    BOOL _sweepIncomplete;                      // an endpoint of this sweep rejected or ignored both capability queries
+    BOOL _sweepTimedOut;                        // ... at least one by not answering in time
+    BOOL _capsFallback;                         // the endpoint being asked refused GET_ALL_CAPABILITIES: GET_CAPABILITIES
+    BOOL _startDelayDone;                       // startDelayAfterTakeover was spent (first transport only)
     HBAVDTPSignal _pending;                     // command we wait a response for; 0 = none
     uint8_t _pendingLabel;
     NSUInteger _txToken;                        // bumped per response/timeout: stale transaction deadlines bail out
@@ -104,10 +108,10 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     __weak IOBluetoothDevice *weakDev = dev;
     _linkProbe = ^BOOL { return weakDev.isConnected; };
     NSString *addr = dev.addressString;
-    _transportProvider = ^(void (^done)(int)) {
-        [helper openTransportForAddress:addr psm:kAVDTPPSM completion:^(int fd, NSInteger code) {
+    _transportProvider = ^(void (^done)(int, uint16_t)) {
+        [helper openTransportForAddress:addr psm:kAVDTPPSM mtuCompletion:^(int fd, uint16_t mtu, NSInteger code) {
             if (fd < 0) HBLOG(@"transport helper failed, code %ld", (long)code);
-            done(fd);
+            done(fd, mtu);
         }];
     };
     _restoreHook = ^{
@@ -123,6 +127,14 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 }
 
 - (instancetype)initWithSignalingChannel:(nullable HBL2CAPChannel *)sig transportProvider:(void (^)(void (^)(int)))provider {
+    void (^fdOnly)(void (^)(int)) = [provider copy];
+    return [self initWithSignalingChannel:sig mtuTransportProvider:^(void (^done)(int, uint16_t)) {
+        fdOnly(^(int fd) { done(fd, 0); });
+    }];
+}
+
+- (instancetype)initWithSignalingChannel:(nullable HBL2CAPChannel *)sig
+                    mtuTransportProvider:(void (^)(void (^)(int, uint16_t)))provider {
     if (!(self = [super init])) return nil;
     _transportFD = -1;
     _transactionTimeout = 5.0;
@@ -278,6 +290,11 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 - (void)transactionTimedOut:(HBAVDTPSignal)sig {
     SLOG(@"no answer to signal %d", sig);
     if (_stopping) { [self stopStepDone]; return; }
+    if (sig == HBAVDTPGetAllCapabilities || sig == HBAVDTPGetCapabilities) {
+        _pending = 0;
+        [self capabilityQueryFailed:sig reason:@"not answered in time" timedOut:YES];
+        return;
+    }
     [self failWithCode:HBErrorTimeout message:[NSString stringWithFormat:@"sink did not answer signal %d", sig]];
 }
 
@@ -423,15 +440,23 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 - (BOOL)discoveryComplete { return _discoveryComplete; }
 
 /// Asks every free sink endpoint (so discoveredCapabilities is complete), then configures the first that fits.
+/// Each endpoint is asked GET_ALL_CAPABILITIES (AVDTP 1.3: the only answer that lists Delay Reporting), and
+/// GET_CAPABILITIES when it refuses that. An endpoint that refuses both, or does not answer in time, is skipped as
+/// unknown: the sweep goes on, but discoveryComplete stays NO.
 - (void)queryNextCapabilities {
     if (_sinks.count == 0) {
-        _discoveryComplete = YES;
+        _discoveryComplete = !_sweepIncomplete;
         if (_fitSEID) {
             _acp = _fitSEID;
             _requestedDelayReporting = _fitDelayReporting;
-            [self sendOrFail:HBAVDTPSetConfiguration
-                     payload:[HBAVDTP setConfigurationPayloadForSEID:_acp intSEID:kIntSEID codec:_codec
-                                                     delayReporting:_requestedDelayReporting]];
+            [self sendSetConfiguration];
+            return;
+        }
+        if (_sweepTimedOut) {
+            [self failWithCode:HBErrorTimeout
+                       message:[NSString stringWithFormat:@"sink did not answer every capability query, and none of "
+                                                          @"those that answered supports %@ at this rate in stereo",
+                                                          _codec.name]];
             return;
         }
         [self failWithCode:HBErrorNoHiResCodec
@@ -440,26 +465,53 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     }
     _acp = _sinks.firstObject.seid;
     [_sinks removeObjectAtIndex:0];
-    [self sendOrFail:HBAVDTPGetCapabilities payload:self.acpPayload];
+    _capsFallback = NO;
+    [self sendOrFail:HBAVDTPGetAllCapabilities payload:self.acpPayload];
+}
+
+- (void)sendSetConfiguration {
+    [self sendOrFail:HBAVDTPSetConfiguration
+             payload:[HBAVDTP setConfigurationPayloadForSEID:_acp intSEID:kIntSEID codec:_codec
+                                             delayReporting:_requestedDelayReporting]];
+}
+
+/// The endpoint being asked refused (or did not answer) a capability query: GET_ALL_CAPABILITIES refused -> ask
+/// GET_CAPABILITIES; otherwise the endpoint stays unknown and the sweep goes on.
+- (void)capabilityQueryFailed:(HBAVDTPSignal)sig reason:(NSString *)reason timedOut:(BOOL)timedOut {
+    if (sig == HBAVDTPGetAllCapabilities && !timedOut) {
+        SLOG(@"endpoint seid=%d: GET_ALL_CAPABILITIES %@, asking GET_CAPABILITIES", _acp, reason);
+        _capsFallback = YES;
+        [self sendOrFail:HBAVDTPGetCapabilities payload:self.acpPayload];
+        return;
+    }
+    SLOG(@"endpoint seid=%d: capabilities unknown (%@ %@), skipped", _acp,
+         sig == HBAVDTPGetAllCapabilities ? @"GET_ALL_CAPABILITIES" : @"GET_CAPABILITIES", reason);
+    _sweepIncomplete = YES;
+    if (timedOut) _sweepTimedOut = YES;
+    [self queryNextCapabilities];
 }
 
 - (void)requestTransport {
     NSUInteger epoch = _epoch;
     __weak HBAVDTPSession *weakSelf = self;
-    _transportProvider(^(int fd) {
+    _transportProvider(^(int fd, uint16_t mtu) {
         HBAVDTPSession *me = weakSelf;
         if (!me || me->_epoch != epoch) { if (fd >= 0) close(fd); return; }
-        [me transportOpened:fd];
+        [me transportOpened:fd mtu:mtu];
     });
 }
 
-- (void)transportOpened:(int)fd {
+- (void)transportOpened:(int)fd mtu:(uint16_t)mtu {
     if (fd < 0) { [self failWithCode:HBErrorTransportFailed message:@"transport channel could not be opened"]; return; }
     _transportFD = fd;
+    _transportMTU = mtu;
     _transportGeneration++;
-    if (self.startDelayAfterTakeover > 0 && _tookOver) {
+    SLOG(@"transport ready: fd %d, MTU %@", fd, mtu ? [NSString stringWithFormat:@"%u", mtu] : @"unknown");
+    if (self.startDelayAfterTakeover > 0 && _tookOver && !_reconfiguring && !_startDelayDone) {
         // Let bluetoothd's own A2DP retry (rejected by the sink ~10 s after the takeover) happen in silence: the
-        // state stays Configured; a stop bumps the epoch and cancels the START.
+        // state stays Configured; a stop bumps the epoch and cancels the START. Only the session's first
+        // transport: a reconfigure's reopen or a codec switch starts at once.
+        _startDelayDone = YES;
         SLOG(@"delaying START by %.1f s (startDelayAfterTakeover)", self.startDelayAfterTakeover);
         [self after:[self nanoseconds:self.startDelayAfterTakeover] do:^(HBAVDTPSession *me) {
             [me sendOrFail:HBAVDTPStart payload:me.acpPayload];
@@ -487,6 +539,19 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     _txToken++;                                   // the deadline no longer applies
     if (type != kMsgAccept) {
         uint8_t errCode = msg.length > 2 ? ((const uint8_t *)msg.bytes)[msg.length - 1] : 0;
+        if (sig == HBAVDTPGetAllCapabilities || sig == HBAVDTPGetCapabilities) {
+            [self capabilityQueryFailed:sig reason:[NSString stringWithFormat:@"rejected (error 0x%02x)", errCode]
+                               timedOut:NO];
+            return;
+        }
+        if (sig == HBAVDTPSetConfiguration && _requestedDelayReporting) {
+            // A sink that lists Delay Reporting may still refuse it in SET_CONFIGURATION: once more without it,
+            // before anything else (the negotiation retry, or the reopen failing).
+            SLOG(@"sink rejected SET_CONFIGURATION with Delay Reporting (error 0x%02x): retrying without it", errCode);
+            _requestedDelayReporting = NO;
+            [self sendSetConfiguration];
+            return;
+        }
         if (_reconfiguring) { [self reconfigureRejected:sig error:errCode]; return; }
         if (_state == HBSessionConnecting || _state == HBSessionConfigured) {
             NSString *why = [NSString stringWithFormat:@"sink rejected signal %d (error 0x%02x)", sig, errCode];
@@ -518,6 +583,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     [_helper terminate];
     if (_transportFD >= 0) close(_transportFD);
     _transportFD = -1;
+    _transportMTU = 0;
     _negotiatedSampleRateBit = 0;
     _negotiatedCodec = nil;
     [self resetDiscoveredCodecs];
@@ -525,6 +591,8 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     _fitSEID = 0;
     _fitDelayReporting = NO;
     _discoveryComplete = NO;
+    _sweepIncomplete = NO;
+    _sweepTimedOut = NO;
     _openAttempts = 0;
     NSUInteger epoch = _epoch;
     [self setState:HBSessionConnecting error:nil];
@@ -604,10 +672,13 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
         _fitSEID = 0;
         _fitDelayReporting = NO;
         _discoveryComplete = NO;
+        _sweepIncomplete = NO;
+        _sweepTimedOut = NO;
         [self resetDiscoveredCodecs];
         [self queryNextCapabilities];
         break;
     }
+    case HBAVDTPGetAllCapabilities:
     case HBAVDTPGetCapabilities: {
         HBAVDTPEndpoint *ep = [HBAVDTPEndpoint new];
         [HBAVDTP parseCapabilities:msg into:ep];
@@ -621,6 +692,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
         } else {
             SLOG(@"endpoint seid=%d: %@", _acp, ep.codecName);
         }
+        if (ep.supportsDelayReporting) SLOG(@"endpoint seid=%d: offers Delay Reporting", _acp);
         if (!_fitSEID && [self endpointFits:ep]) {
             _fitSEID = _acp;
             _fitDelayReporting = ep.supportsDelayReporting;
@@ -704,6 +776,13 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
         SLOG(@"reconfigure to 0x%02x ignored: %@ cannot run at that rate", sfBit, _codec.name);
         return;
     }
+    if (_codec.isAptXHD) {
+        // RECONFIGURE is not assumed to work for aptX HD: the stream is closed and set up again at the new rate.
+        SLOG(@"reconfiguring aptX HD: rate bit 0x%02x -> 0x%02x (CLOSE and renegotiate, the link stays)",
+             _negotiatedSampleRateBit, sfBit);
+        [self reopenWithCodec:[_codec configWithSampleRateBit:sfBit] sampleRateBit:sfBit];
+        return;
+    }
     SLOG(@"reconfiguring: rate bit 0x%02x -> 0x%02x", _negotiatedSampleRateBit, sfBit);
     _reconfiguring = YES;
     _sinkDelayTenthsMs = 0;
@@ -729,6 +808,11 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     }
     HBCodecConfig *target = [codec configWithSampleRateBit:sfBit];
     SLOG(@"switching codec: %@ -> %@ (CLOSE and renegotiate, the link stays)", _codec, target);
+    [self reopenWithCodec:target sampleRateBit:sfBit];
+}
+
+/// Suspended for the delegate, then CLOSE; the CLOSE accept leads to DISCOVER … START on a new transport.
+- (void)reopenWithCodec:(HBCodecConfig *)target sampleRateBit:(uint8_t)sfBit {
     _reconfiguring = YES;
     _sinkDelayTenthsMs = 0;
     _reopening = YES;
@@ -768,6 +852,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     [_helper terminate];
     if (_transportFD >= 0) close(_transportFD);
     _transportFD = -1;
+    _transportMTU = 0;
 }
 
 #pragma mark - Stop

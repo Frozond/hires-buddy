@@ -19,7 +19,50 @@
 - (void)tearDown {
     [_client terminate];
     unsetenv("FAKE_FAIL");
+    unsetenv("FAKE_MTU");
+    unsetenv("FAKE_SHORT");
     [super tearDown];
+}
+
+- (void)testReceivesTheChannelMTUWithTheFD {
+    setenv("FAKE_MTU", "672", 1);
+    _client = [[HBTransportHelperClient alloc] initWithHelperURL:self.fakeURL];
+    XCTestExpectation *e = [self expectationWithDescription:@"fd"];
+    [_client openTransportForAddress:@"00-00-00-00-00-00" psm:0x19 mtuCompletion:^(int fd, uint16_t mtu, NSInteger code) {
+        XCTAssertGreaterThan(fd, 0);
+        XCTAssertEqual(mtu, 672);
+        XCTAssertEqual(code, 0);
+        if (fd >= 0) close(fd);
+        [e fulfill];
+    }];
+    [self waitForExpectationsWithTimeout:5 handler:nil];
+}
+
+- (void)testOldFiveByteMessageReadsAsUnknownMTU {
+    setenv("FAKE_SHORT", "1", 1);
+    _client = [[HBTransportHelperClient alloc] initWithHelperURL:self.fakeURL];
+    XCTestExpectation *e = [self expectationWithDescription:@"fd"];
+    [_client openTransportForAddress:@"00-00-00-00-00-00" psm:0x19 mtuCompletion:^(int fd, uint16_t mtu, NSInteger code) {
+        XCTAssertGreaterThan(fd, 0);
+        XCTAssertEqual(mtu, 0);
+        XCTAssertEqual(code, 0);
+        if (fd >= 0) close(fd);
+        [e fulfill];
+    }];
+    [self waitForExpectationsWithTimeout:5 handler:nil];
+}
+
+- (void)testFailureCarriesNoMTU {
+    setenv("FAKE_FAIL", "24", 1);
+    _client = [[HBTransportHelperClient alloc] initWithHelperURL:self.fakeURL];
+    XCTestExpectation *e = [self expectationWithDescription:@"fail"];
+    [_client openTransportForAddress:@"00-00-00-00-00-00" psm:0x19 mtuCompletion:^(int fd, uint16_t mtu, NSInteger code) {
+        XCTAssertEqual(fd, -1);
+        XCTAssertEqual(mtu, 0);
+        XCTAssertEqual(code, 24);
+        [e fulfill];
+    }];
+    [self waitForExpectationsWithTimeout:5 handler:nil];
 }
 
 - (void)testReceivesFileDescriptorFromHelper {
