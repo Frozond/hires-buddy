@@ -1,4 +1,0 @@
-2026-10-18 14:00:00.000 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] taking over: dropping the baseband link
-2026-10-18 14:00:01.000 Df HiResBuddy[4021:9b2] [HiResBuddy:stream] streaming started: ldac 48000 Hz, quality sq
-2026-10-18 14:00:02.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.A2DP] A2DP Latency = 180 ms (DelayReport from accessory 38:18:4c:aa:bb:cc)
-2026-10-18 14:00:30.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] stream stopped

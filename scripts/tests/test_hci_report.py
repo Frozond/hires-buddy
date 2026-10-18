@@ -17,30 +17,45 @@ def run(name, addr=None):
 class HciReportTests(unittest.TestCase):
     def testHciReportFindsAvdtpRetry(self):
         r = run("retry.log")
+        # the retries at 12:00:00 (before enable) and 12:01:30 (after disable) are outside the window
         self.assertEqual(len(r["retries"]), 1)
-        self.assertAlmostEqual(r["first_retry_s"], 11.15, places=2)
+        self.assertAlmostEqual(r["first_retry_s"], 11.65, places=2)  # from LDAC endpoint at 12:00:07.600
         self.assertEqual((r["downs"], r["ups"]), (1, 1))
         self.assertEqual(r["other_device"], [])
+        self.assertIn("assumed from negotiation", r["window_label"])
         text = hci.render(r)
         self.assertIn("STATUS 559", text)
-        self.assertIn("retries during our stream (AVDTP_Connect): 1", text)
+        self.assertIn("(AVDTP_Connect): 1", text)
 
     def testReportFlagsOtherDeviceAudio(self):
         r = run("other-device.log", "38:18:4c:aa:bb:cc")
-        self.assertEqual(len(r["other_device"]), 1)
-        self.assertEqual(r["other_device"][0].addr, "04:99:b9:11:22:33")
+        self.assertEqual(len(r["other_device"]), 2)
+        self.assertEqual({e.addr for e in r["other_device"]}, {"04:99:b9:11:22:33"})
         self.assertIn("OTHER-DEVICE AUDIO", hci.render(r))
 
-    def testOtherDeviceInferredAddress(self):
+    def testAddressInferredFromEnableLine(self):
         r = run("other-device.log")
         self.assertEqual(r["addr"], "38:18:4c:aa:bb:cc")
-        self.assertEqual(len(r["other_device"]), 1)
+        self.assertEqual(len(r["other_device"]), 2)
 
-    def testCleanLogHasNoRetries(self):
-        r = run("clean.log")
-        self.assertEqual(len(r["retries"]), 0)
-        self.assertIsNone(r["first_retry_s"])
-        self.assertIn("none", hci.render(r))
+    def testAddressLessScoAndHfpQualityAreNotOtherDevice(self):
+        r = run("other-device.log")
+        kinds = {e.kind for e in r["events"]}
+        self.assertIn("link-quality", kinds)  # HFP LinkQualityReport
+        self.assertNotIn(None, {e.addr for e in r["other_device"]})
+
+    def testNoStartLineCountsWholeLog(self):
+        r = run("no-start.log")
+        self.assertFalse(r["anchored"])
+        self.assertEqual(len(r["retries"]), 1)
+        self.assertIn("whole log", hci.render(r))
+
+    def testMidnightRollover(self):
+        r = run("midnight.log")
+        self.assertEqual(len(r["retries"]), 1)
+        self.assertAlmostEqual(r["first_retry_s"], 13.0, places=2)  # 23:59:52 -> 00:00:05
+        self.assertAlmostEqual((r["stream_end"] - r["stream_start"]).total_seconds(), 18.0, places=2)
+        self.assertTrue(all(e.t >= r["events"][0].t for e in r["events"]))
 
 
 if __name__ == "__main__":

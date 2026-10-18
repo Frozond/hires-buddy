@@ -5,6 +5,7 @@ Usage: hci-report.py <bt-*.log | *.pklg> [--addr xx:xx:xx:xx:xx:xx]
 Python 3 standard library only.
 """
 import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -33,21 +34,32 @@ def classify(sub, cat, msg):
             m = re.search(r"auto quality:\s*(\w+)\s*(?:→|->)\s*(\w+)", msg)
             if m:
                 order = {"sq": 0, "mq": 1, "hq": 2}
-                a, b = m.groups()
-                if a in order and b in order:
-                    return "auto-down" if order[b] < order[a] else "auto-up"
+                x, y = m.groups()
+                if x in order and y in order:
+                    return "auto-down" if order[y] < order[x] else "auto-up"
             return "auto-other"
+        # end / restore patterns first, so "streaming" never shadows them
+        if re.match(r"disable\b", msg):
+            return "app-disable"
+        if "reconnect for system audio" in msg:
+            return "app-sysaudio"
+        if "restore:" in msg:
+            return "app-restore"
+        if re.match(r"enable:", msg):
+            return "app-enable"
         if "taking over" in msg:
             return "app-takeover"
         if "signaling attempt" in msg:
             return "app-attempt"
-        if re.search(r"streaming|stream started", msg):
-            return "app-stream-start"
-        if re.search(r"stream stopped|stopped streaming|restore:", msg):
-            return "app-stream-end"
+        if "endpoint seid" in msg:
+            return "app-endpoint"
+        if re.match(r"streaming\b", msg):
+            return "app-streaming"
         return None
     if sub != "com.apple.bluetooth":
         return None
+    if "LinkQualityReport" in msg or "SNR" in msg or "Retransmission" in msg:
+        return "link-quality"
     if "AVDTP_Connect(" in msg:
         return "avdtp-connect"
     if "AVDTP_CONNECT_CFM" in msg:
@@ -68,8 +80,6 @@ def classify(sub, cat, msg):
         return "a2dp-delay"
     if "SCO" in msg or cat == "Server.Handsfree" or "HFP" in msg:
         return "sco-hfp"
-    if "SNR" in msg or "Retransmission" in msg:
-        return "link-quality"
     return None
 
 
@@ -95,6 +105,9 @@ def parse_log(path):
 
 
 def infer_addr(events):
+    for e in events:
+        if e.kind == "app-enable" and e.addr:
+            return e.addr
     cnt = Counter(e.addr for e in events if e.addr and e.kind.startswith(("acl", "l2cap", "a2dp", "avdtp")))
     return cnt.most_common(1)[0][0] if cnt else None
 
@@ -109,22 +122,36 @@ def analyse(events, addr=None):
         addr = norm_addr(addr)
     for e in events:
         e.ours = e.addr is None or addr is None or e.addr == addr
-    starts = [e.t for e in events if e.kind == "app-stream-start"]
-    ends = [e.t for e in events if e.kind == "app-stream-end"]
     t0 = events[0].t if events else None
-    s = starts[0] if starts else None
-    stream_end = None
-    if s is not None:
-        later = [t for t in ends if t > s]
-        stream_end = later[-1] if later else events[-1].t
-    in_stream = lambda e: s is not None and s <= e.t <= stream_end
-    retries = [e for e in events if e.kind == "avdtp-connect" and in_stream(e)]
-    other = [e for e in events if e.kind in ("a2dp-delay", "sco-hfp") and not e.ours and in_stream(e)]
+
+    def first(k): return next((e for e in events if e.kind == k), None)
+    def last(*ks): return next((e for e in reversed(events) if e.kind in ks), None)
+    anchor = None
+    if first("app-streaming"):
+        anchor, label = first("app-streaming"), "stream start"
+    elif last("app-attempt", "app-endpoint"):
+        anchor, label = last("app-attempt", "app-endpoint"), "stream start (assumed from negotiation)"
+    elif first("app-takeover"):
+        anchor, label = first("app-takeover"), "stream start (assumed from takeover)"
+    elif first("app-enable"):
+        anchor, label = first("app-enable"), "stream start (assumed from enable)"
+    if anchor:
+        s = anchor.t
+        end = next((e for e in events if e.t > s and e.kind in ("app-disable", "app-sysaudio")), None)
+        stream_end = end.t if end else events[-1].t
+        window_label = label
+    else:
+        s, stream_end = events[0].t, events[-1].t
+        window_label = "no app anchor: counting over the whole log"
+    in_stream = lambda e: s <= e.t <= stream_end
+    retries = [e for e in events if e.kind == "avdtp-connect" and e.ours and in_stream(e)]
+    other = [e for e in events if e.kind in ("a2dp-delay", "sco-hfp") and e.addr and not e.ours and in_stream(e)]
     return {
         "events": events, "t0": t0, "addr": addr, "addr_inferred": inferred,
-        "stream_start": s, "stream_end": stream_end,
+        "stream_start": s, "stream_end": stream_end, "window_label": window_label,
+        "anchored": anchor is not None,
         "retries": retries,
-        "first_retry_s": (retries[0].t - s).total_seconds() if retries and s else None,
+        "first_retry_s": (retries[0].t - s).total_seconds() if retries else None,
         "downs": sum(1 for e in events if e.kind == "auto-down"),
         "ups": sum(1 for e in events if e.kind == "auto-up"),
         "other_device": other,
@@ -142,11 +169,9 @@ def render(res):
     out.append("Summary")
     if res["addr"]:
         out.append("  device: %s%s" % (res["addr"], " (inferred)" if res["addr_inferred"] else ""))
-    if res["stream_start"] is None:
-        out.append("  no stream start found in the log (no HiResBuddy 'streaming' line)")
-    else:
-        dur = (res["stream_end"] - res["stream_start"]).total_seconds()
-        out.append("  stream: %.1f s" % dur)
+    out.append("  window: %s (%.1f s, at %+.1f s)" % (res["window_label"],
+               (res["stream_end"] - res["stream_start"]).total_seconds(),
+               (res["stream_start"] - t0).total_seconds()))
     out.append("  bluetoothd A2DP retries during our stream (AVDTP_Connect): %d" % len(res["retries"]))
     fr = res["first_retry_s"]
     out.append("  stream start to first retry: %s" % ("%.1f s" % fr if fr is not None else "n/a"))
@@ -161,7 +186,7 @@ def render(res):
 
 
 def report_pklg(path):
-    tshark = shutil.which("tshark") or ("/opt/homebrew/bin/tshark" if shutil.os.path.exists("/opt/homebrew/bin/tshark") else None)
+    tshark = shutil.which("tshark") or ("/opt/homebrew/bin/tshark" if os.path.exists("/opt/homebrew/bin/tshark") else None)
     if not tshark:
         print("tshark not found (brew install wireshark); cannot read .pklg", file=sys.stderr)
         return 2

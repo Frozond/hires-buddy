@@ -101,16 +101,16 @@ equivalent, used for hardware testing. **Do not run `probe` while macOS is playi
 headphones:** opening the AVDTP signaling channel next to macOS's own makes the headphones drop the
 Bluetooth link about 5 s later, and they do not reconnect by themselves.
 
-## Как снять дамп для баг-репорта
+## Capturing a dump for a bug report
 
 ```
 scripts/hci-capture.sh -d 120 -o ~/Desktop/bt
 python3 scripts/hci-report.py ~/Desktop/bt/bt-*.log
 ```
 
-Скрипт пишет логи `bluetoothd` и приложения, отчёт показывает повторные AVDTP-соединения macOS,
-разрывы ACL, шаги Auto-качества и чужое аудио во время стрима. Подробности и что приложить к
-баг-репорту: [docs/measurements/README.md](docs/measurements/README.md).
+The script records the `bluetoothd` and app logs; the report shows macOS's own repeated AVDTP
+connections, ACL drops, Auto-quality steps and other devices' audio during the stream. Details and
+what to attach to a bug report: [docs/measurements/README.md](docs/measurements/README.md).
 
 ## The original prototype
 

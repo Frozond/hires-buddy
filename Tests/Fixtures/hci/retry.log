@@ -1,20 +1,25 @@
 Timestamp               Ty Process[PID:TID]
-2026-10-18 12:00:00.100 Df HiResBuddy[4021:9b2] [HiResBuddy:app] output switched to HiRes Buddy
-2026-10-18 12:00:00.500 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] taking over: dropping the baseband link
-2026-10-18 12:00:01.200 Df bluetoothd[112:3a1f] [com.apple.bluetooth:CBStackDeviceMonitor] ACL disconnected: 38:18:4c:aa:bb:cc, result 0, reason 0x16
-2026-10-18 12:00:02.000 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] signaling attempt 1/10
-2026-10-18 12:00:02.300 Df bluetoothd[112:3a1f] [com.apple.bluetooth:CBStackDeviceMonitor] ACL connected: 38:18:4c:aa:bb:cc
-2026-10-18 12:00:02.350 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.L2CAPChannel] connectedCB 38:18:4c:aa:bb:cc PSM 0x19 result:0
-2026-10-18 12:00:03.100 Df HiResBuddy[4021:9b2] [HiResBuddy:stream] streaming started: ldac 96000 Hz, quality hq
-2026-10-18 12:00:04.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.A2DP] A2DP Latency = 180 ms (DelayReport from accessory 38:18:4c:aa:bb:cc)
-2026-10-18 12:00:10.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.Audio] HFP LinkQualityReport: RSSI = -62 for 38:18:4c:aa:bb:cc
-2026-10-18 12:00:14.250 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] AVDTP_Connect(38:18:4c:aa:bb:cc)
-2026-10-18 12:00:14.300 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] State transition: IDLE -> CONNECTING
-2026-10-18 12:00:14.420 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] Received DISCOVER - REJECT
-2026-10-18 12:00:14.430 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] AVDTP_CONNECT_CFM(result= STATUS 559)
-2026-10-18 12:00:14.600 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.L2CAPChannel] disconnectedCB 38:18:4c:aa:bb:cc reason: 0x13
-2026-10-18 12:00:20.000 If HiResBuddy[4021:9b2] [HiResBuddy:stream] auto quality: hq → sq (backlog 0 B, backpressure 85, drops 0, write errors 0, queued 0.30 s)
-2026-10-18 12:00:40.000 If HiResBuddy[4021:9b2] [HiResBuddy:stream] auto quality: sq → hq (backlog 0 B, backpressure 0, drops 0, write errors 0, queued 0.50 s)
-2026-10-18 12:01:00.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.Core] Disconnect connection handle 0x0042 SNR: 18 dB
-2026-10-18 12:01:00.001 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.Core] Retransmission Rx: 37
-2026-10-18 12:01:01.000 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] restore: link down, reconnecting
+2026-10-18 12:00:00.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] AVDTP_Connect(38:18:4c:aa:bb:cc)
+2026-10-18 12:00:00.050 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] AVDTP_CONNECT_CFM(result= STATUS 559)
+2026-10-18 12:00:05.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] enable: WH-1000XM4 38:18:4c:aa:bb:cc, ldac, quality auto
+2026-10-18 12:00:05.500 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] taking over: dropping the baseband link
+2026-10-18 12:00:06.200 Df bluetoothd[112:3a1f] [com.apple.bluetooth:CBStackDeviceMonitor] ACL disconnected: 38:18:4c:aa:bb:cc, result 0, reason 0x16
+2026-10-18 12:00:07.000 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] signaling attempt 1/10: opening PSM 0x19
+2026-10-18 12:00:07.300 Df bluetoothd[112:3a1f] [com.apple.bluetooth:CBStackDeviceMonitor] ACL connected: 38:18:4c:aa:bb:cc
+2026-10-18 12:00:07.350 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.L2CAPChannel] connectedCB 38:18:4c:aa:bb:cc PSM 0x19 result:0
+2026-10-18 12:00:07.600 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] LDAC endpoint seid=3 rates=0x3c modes=0x07
+2026-10-18 12:00:07.700 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] ignoring response type 3 to signal 1 label 7
+2026-10-18 12:00:09.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.A2DP] A2DP Latency = 180 ms (DelayReport from accessory 38:18:4c:aa:bb:cc)
+2026-10-18 12:00:15.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.Audio] HFP LinkQualityReport: RSSI = -62
+2026-10-18 12:00:19.250 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] AVDTP_Connect(38:18:4c:aa:bb:cc)
+2026-10-18 12:00:19.300 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] State transition: IDLE -> CONNECTING
+2026-10-18 12:00:19.420 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] Received DISCOVER - REJECT
+2026-10-18 12:00:19.430 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] AVDTP_CONNECT_CFM(result= STATUS 559)
+2026-10-18 12:00:19.600 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.L2CAPChannel] disconnectedCB 38:18:4c:aa:bb:cc reason: 0x13
+2026-10-18 12:00:25.000 If HiResBuddy[4021:9b2] [HiResBuddy:stream] auto quality: hq → sq (backlog 0 B, backpressure 85, drops 0, write errors 0, queued 0.30 s)
+2026-10-18 12:00:45.000 If HiResBuddy[4021:9b2] [HiResBuddy:stream] auto quality: sq → hq (backlog 0 B, backpressure 0, drops 0, write errors 0, queued 0.50 s)
+2026-10-18 12:01:05.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.Core] Disconnect connection handle 0x0042 SNR: 18 dB
+2026-10-18 12:01:05.001 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.Core] Retransmission Rx: 37
+2026-10-18 12:01:06.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] disable
+2026-10-18 12:01:06.500 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] reconnect for system audio: status 0x0
+2026-10-18 12:01:30.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Stack.AVDTP] AVDTP_Connect(38:18:4c:aa:bb:cc)

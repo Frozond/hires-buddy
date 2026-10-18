@@ -21,19 +21,21 @@ if [ -d /Applications/PacketLogger.app ]; then
 else
   echo "PacketLogger not installed (Additional Tools for Xcode); capturing the unified log only."
 fi
-echo "Writing $log ${dur:+(}$([ "$dur" -gt 0 ] && echo "$dur s)" || echo "until Ctrl-C")"
+if [ "$dur" -gt 0 ]; then when="$dur s"; else when="until Ctrl-C"; fi
+echo "Writing $log ($when)"
+# log(1) block-buffers into a file, so the tail of the capture only appears once it is stopped
+# gracefully: we send it SIGINT after a 1 s pause instead of killing it hard.
 pred='(subsystem == "com.apple.bluetooth") OR (subsystem == "HiResBuddy")'
+log stream --style compact --info --predicate "$pred" > "$log" &
+pid=$!
+stop() { sleep 1; kill -INT "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; exit 0; }
+trap stop INT TERM
 if [ "$dur" -gt 0 ]; then
-  log stream --style compact --info --predicate "$pred" > "$log" &
-  pid=$!
-  trap 'kill $pid 2>/dev/null || true' EXIT
-  sleep "$dur"
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
-  trap - EXIT
+  sleep "$dur" & wait $!
+  trap - INT TERM
+  sleep 1; kill -INT "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
 else
-  trap 'echo; echo "stopped"' INT
-  log stream --style compact --info --predicate "$pred" > "$log" || true
+  wait "$pid" || true
 fi
 echo "Done: $log"
 echo "Report: python3 $(dirname "$0")/hci-report.py $log"

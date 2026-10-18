@@ -10,7 +10,8 @@ scripts/hci-capture.sh -d 120 -o ~/Desktop/bt     # 120 s; omit -d to run until 
 ```
 
 It writes `bt-<timestamp>.log`: the unified log of `bluetoothd` (`com.apple.bluetooth`) and of the app
-(`HiResBuddy`), including INFO level (the Auto-quality decisions are INFO). Start it, then start the
+(`HiResBuddy`), including INFO level (the Auto-quality decisions are INFO). `log` buffers file output, so the last lines appear when the capture is stopped; the script waits 1 s and
+interrupts `log` gracefully (Ctrl-C is fine). Start it, then start the
 stream and reproduce the problem (a glitch 10-20 s in, 990 kbps with interference, etc.).
 
 Optional HCI trace: if `/Applications/PacketLogger.app` exists (Additional Tools for Xcode) the script
@@ -30,6 +31,14 @@ The timeline is in seconds from the first event. Kinds: `app-*` (our takeover, s
 stream start/end), `auto-down/up` (Auto quality), `avdtp-connect/-discover/-state/-result` (bluetoothd
 opening its own A2DP connection), `acl-up/down`, `l2cap-up/down`, `sco-hfp`, `a2dp-delay`,
 `link-quality` (SNR, retransmissions). The `.pklg` mode prints AVDTP signal ids and L2CAP PSM/CID per packet.
+
+## Stream window
+
+Metrics are counted inside the stream window. Start: an explicit `[app] streaming` line if present;
+otherwise the last `signaling attempt` / `LDAC endpoint` line (reported as "stream start (assumed from
+negotiation)"); otherwise `taking over`, then `enable:`. End: `disable` or `reconnect for system audio`,
+else the end of the log. `restore: link down` is an event (`app-restore`), not an end. With no app line at
+all the whole log is counted and the report says so.
 
 ## Metrics
 
