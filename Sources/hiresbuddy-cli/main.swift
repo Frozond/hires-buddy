@@ -118,7 +118,9 @@ if let wavPath {
     do { c = try AudioCapture() } catch {   // at the device's current rate
         die("\(AudioCapture.deviceName): \(error) (install it with driver/build.sh and driver/install.sh)", code: 69)
     }
-    c.limitRates(to: codec.supportedRates)   // aptX HD: an 88.2/96 kHz device is set to 48 kHz
+    do { try c.limitRates(to: codec.supportedRates) } catch {   // aptX HD: an 88.2/96 kHz device is set to 48 kHz
+        die("\(AudioCapture.deviceName): cannot set a \(codec.displayName) rate: \(error)", code: 69)
+    }
     sampleRate = LDACSampleRate(rawValue: c.sampleRate) ?? .hz48000
     let s = OutputDeviceSwitcher()
     guard let hiresBuddy = s.deviceID(named: AudioCapture.deviceName) else { die("\(AudioCapture.deviceName) vanished", code: 69) }
@@ -163,7 +165,7 @@ capture?.onVolumeChange { v in printError(String(format: "volume %.2f", v)) }
 
 streamer.onStats = { s in
     let level = meter.map { String(format: "  peak %.0f dBFS", $0.takePeakDBFS()) } ?? ""
-    let q = codec != .ldac ? s.codecName : s.autoQuality ? "auto:\(s.quality)" : "\(s.quality)"
+    let q = s.codec != .ldac ? s.codecName : s.autoQuality ? "auto:\(s.quality)" : "\(s.quality)"
     print(String(format: "%5.0fs  %@  %d Hz  %4d kbit/s  packets %6d  buffer %.2fs  drops %d  write errors %d  backpressure %d  overflows %d  backlog %d B",
                  s.uptime, q, s.sampleRate, s.bitrateKbps, s.packets, s.bufferSeconds, s.dropEvents,
                  s.writeErrors, s.backpressureTicks, s.inputOverflows, s.backlogBytes) + level)

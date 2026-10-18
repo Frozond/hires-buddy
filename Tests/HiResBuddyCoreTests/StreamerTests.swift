@@ -439,6 +439,7 @@ final class StreamerTests: XCTestCase {
         let stamps = packets.map { $0[4..<8].reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
         XCTAssertEqual(Set(zip(stamps.dropFirst(), stamps).map { $0 &- $1 }), [UInt32(32 * 4)], "timestamp in samples")
         XCTAssertEqual(streamer.stats.codecName, "aptX HD")
+        XCTAssertEqual(reports.last?.codec, .aptxHD)
         XCTAssertEqual(reports.last?.codecName, "aptX HD")
         XCTAssertEqual(reports.last?.nominalBitrateKbps, 576)
         XCTAssertEqual(reports.last?.autoQuality, false)
@@ -480,6 +481,49 @@ final class StreamerTests: XCTestCase {
         streamer.stop()
         _ = h.reader.finish()
         XCTAssertEqual(rates, [.hz48000, .hz44100, .hz48000])
+    }
+
+    func testCodecSwitchWhileBusyRevertsAndRetriesOnce() throws {
+        let h = try Harness()
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { kind, rate, q in
+            kind == .ldac ? try LDACEncoder(sampleRate: rate, quality: q) as any AudioCodec : FakeAptXCodec()
+        })
+        streamer.codecRetryDelay = 0.5
+        var changes: [CodecKind] = []
+        streamer.onCodecChange = { changes.append($0) }
+        try streamer.start(source: SineSource(rate: 44100, seconds: 3, preroll: 0.3))
+        spin(0.3)
+        streamer.reconfigure(sampleRate: .hz44100)          // the session is busy for 0.3 s
+        streamer.switchCodec(to: .aptxHD)
+        XCTAssertEqual(streamer.codec, .ldac, "not started: reverted at once")
+        XCTAssertEqual(changes, [.ldac])
+        XCTAssertEqual(h.session.switchedCodecs.count, 0)
+        spin(0.8)
+        XCTAssertEqual(h.session.switchedCodecs.map(\.isAptXHD), [true], "one retry once the session is free")
+        XCTAssertEqual(streamer.codec, .aptxHD)
+        XCTAssertEqual(changes, [.ldac, .aptxHD])
+        streamer.stop()
+        _ = h.reader.finish()
+    }
+
+    func testCodecSwitchThatNeverStartsStaysReverted() throws {
+        let h = try Harness()
+        h.session.refusesCodecSwitch = true
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq, makeCodec: { kind, rate, q in
+            kind == .ldac ? try LDACEncoder(sampleRate: rate, quality: q) as any AudioCodec : FakeAptXCodec()
+        })
+        streamer.codecRetryDelay = 0.2
+        var changes: [CodecKind] = []
+        streamer.onCodecChange = { changes.append($0) }
+        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
+        spin(0.3)
+        streamer.switchCodec(to: .aptxHD)
+        spin(0.6)
+        XCTAssertEqual(streamer.codec, .ldac)
+        XCTAssertEqual(changes, [.ldac], "one revert, no second report after the failed retry")
+        XCTAssertEqual(streamer.stats.codec, .ldac)
+        streamer.stop()
+        _ = h.reader.finish()
     }
 
     func testCodecSwitchMidStreamRenegotiatesWithoutStopping() throws {
@@ -601,8 +645,11 @@ private final class FakeSession: HBAVDTPSession {
 
     /// As the real session: Suspended at once (CLOSE), Streaming 0.3 s later on the new codec — on a new socket under
     /// the same fd number when `reopensTransport` is set.
+    /// The session never starts a codec switch (as when it is stuck busy).
+    var refusesCodecSwitch = false
+
     override func switchCodec(to codec: HBCodecConfig, sampleRateBit sfBit: UInt8) {
-        guard fakeState == .streaming, !busy else { return }
+        guard fakeState == .streaming, !busy, !refusesCodecSwitch else { return }
         switchedCodecs.append(codec)
         busy = true
         pendingBit = sfBit

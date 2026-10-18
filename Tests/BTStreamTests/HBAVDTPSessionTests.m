@@ -90,9 +90,11 @@ static uint8_t SignalOf(NSData *msg) { return msg.length > 1 ? ((const uint8_t *
     [super tearDown];
 }
 
-// SBC, AAC and LDAC capability responses (XM4 captures, labels 2..4 as the session sends them).
+// SBC, AAC and LDAC capability responses (XM4 captures, labels 2..4 as the session sends them). The session asks
+// every free endpoint before configuring, so with LDAC the DISCOVER answer is the XM4's trimmed to its first three
+// sink endpoints (seid 1–3: SBC, AAC, LDAC); without, all six of the capture (seid 3–6 answering SBC).
 - (void)replyDiscoverAndCaps:(BOOL)withLDAC {
-    [_fake reply:HEX(@"12 01 04 08 08 08 0c 08 10 08 14 08 18 08")];
+    [_fake reply:withLDAC ? HEX(@"12 01 04 08 08 08 0c 08") : HEX(@"12 01 04 08 08 08 0c 08 10 08 14 08 18 08")];
     XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPGetCapabilities);
     [_fake reply:HEX(@"22 02 01 00 07 06 00 00 ff ff 02 35")];
     [_fake reply:HEX(@"32 02 01 00 07 08 00 02 c0 01 8c 84 e2 00 04 02 02 00")];
@@ -212,11 +214,10 @@ static uint8_t SignalOf(NSData *msg) { return msg.length > 1 ? ((const uint8_t *
 - (void)testLDACEndpointWithoutRequestedRateIsSkipped {
     [_session startWithSampleRateBit:0x02];               // 176.4 kHz: the XM4's LDAC caps (0x3c) lack it
     [self replyDiscoverAndCaps:YES];
-    for (NSString *label in @[ @"5", @"6", @"7" ])         // endpoints 4..6: SBC only
-        [_fake reply:HEX([label stringByAppendingString:@"2 02 01 00 07 06 00 00 ff ff 02 35"])];
     XCTAssertEqual(_session.state, HBSessionFailed);
     XCTAssertEqual(_recorder.lastError.code, HBErrorNoLDAC);
-    XCTAssertEqual(_session.discoveredSinkCount, 6u);
+    XCTAssertEqual(_session.discoveredSinkCount, 3u);
+    XCTAssertTrue(_session.discoveryComplete);
     XCTAssertEqual(_session.discoveredLDACRates, 0x3c, @"LDAC is there, just not at this rate");
 }
 
@@ -569,12 +570,12 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
                                                 @(HBSessionSuspended), @(HBSessionStreaming) ]));
 }
 
-/// DISCOVER → SBC, AAC, LDAC (seid 3), aptX HD 44.1/48 stereo (seid 4) → SET_CONFIGURATION for aptX HD at 48 kHz on
-/// seid 4 → OPEN → transport → START.
+/// DISCOVER (seid 1–4) → SBC, AAC, LDAC (seid 3), aptX HD 44.1/48 stereo (seid 4) → SET_CONFIGURATION for aptX HD at
+/// 48 kHz on seid 4 → OPEN → transport → START.
 - (void)driveAptXHDToStreaming {
     [_session startWithCodec:HBCodecConfig.aptxHD sampleRateBit:0x10];
     XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPDiscover);
-    [_fake reply:HEX(@"12 01 04 08 08 08 0c 08 10 08 14 08 18 08")];
+    [_fake reply:HEX(@"12 01 04 08 08 08 0c 08 10 08")];
     [_fake reply:HEX(@"22 02 01 00 07 06 00 00 ff ff 02 35")];
     [_fake reply:HEX(@"32 02 01 00 07 08 00 02 c0 01 8c 84 e2 00 04 02 02 00")];
     [_fake reply:HEX(@"42 02 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00")];   // LDAC: not asked for
@@ -610,9 +611,7 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
 
 - (void)testAptXHDRequestedButNotOfferedFails {
     [_session startWithCodec:HBCodecConfig.aptxHD sampleRateBit:0x10];
-    [self replyDiscoverAndCaps:YES];                    // SBC, AAC, LDAC on seid 1-3; then SBC on seid 4-6
-    for (NSString *label in @[ @"5", @"6", @"7" ])
-        [_fake reply:HEX([label stringByAppendingString:@"2 02 01 00 07 06 00 00 ff ff 02 35"])];
+    [self replyDiscoverAndCaps:YES];                    // SBC, AAC, LDAC on seid 1-3: no aptX HD
     XCTAssertEqual(_session.state, HBSessionFailed);
     XCTAssertEqual(_recorder.lastError.code, HBErrorNoHiResCodec);
     XCTAssertTrue([_recorder.lastError.localizedDescription containsString:@"aptX HD"]);
@@ -852,6 +851,30 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
     XCTAssertEqual(_fake.sent.count, sent);
     XCTAssertFalse(_session.reconfiguring);
     XCTAssertEqual(_session.state, HBSessionStreaming);
+}
+
+- (void)testEveryFreeEndpointIsQueriedBeforeConfiguring {
+    // LDAC on the first endpoint, aptX HD on the second: both are asked before SET_CONFIGURATION picks the LDAC one.
+    [_session startWithSampleRateBit:0x10];
+    [_fake reply:HEX(@"12 01 04 08 08 08")];                          // free sinks seid 1, 2
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"20 02 04"));
+    [_fake reply:HEX(@"22 02 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 04 02 02 00")];   // LDAC fits …
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"30 02 08"), @"… but the next endpoint is still asked");
+    XCTAssertFalse(_session.discoveryComplete);
+    [_fake reply:HEX(@"32 02 01 00 07 0d 00 ff d7 00 00 00 24 00 32 00 00 00 00")];
+    XCTAssertTrue(_session.discoveryComplete);
+    NSData *conf = _fake.sent.lastObject;
+    XCTAssertEqual(SignalOf(conf), HBAVDTPSetConfiguration);
+    XCTAssertEqualObjects([conf subdataWithRange:NSMakeRange(2, conf.length - 2)],
+                          [HBAVDTP setConfigurationPayloadForSEID:1 intSEID:1 ldacSampleRateBit:0x10 channelModeBit:0x01],
+                          @"configured on the first endpoint that fits");
+    XCTAssertEqualObjects(_session.discoveredCapabilities, (@{ @"ldacRates": @0x3c, @"aptxHDRates": @0x30, @"aptxHDChannels": @0x02 }));
+    [_fake reply:HEX(@"42 03")];
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"50 06 04"), @"OPEN on seid 1");
+    [_fake reply:HEX(@"52 06")];
+    [_fake reply:HEX(@"62 07")];
+    XCTAssertEqual(_session.state, HBSessionStreaming);
+    XCTAssertTrue(_session.discoveryComplete);
 }
 
 - (void)testReconfigureOnlyFromStreaming {

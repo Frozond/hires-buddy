@@ -216,6 +216,10 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// Free (not in-use) sink endpoints the last DISCOVER returned; 0 before DISCOVER. With HBErrorNoHiResCodec: 0 means
 /// every endpoint was in use (says nothing about LDAC); > 0 with discoveredLDACRates == 0 means none has LDAC.
 @property(readonly) NSUInteger discoveredSinkCount;
+/// YES once every free sink endpoint of the last DISCOVER answered GET_CAPABILITIES (the session asks them all
+/// before SET_CONFIGURATION, then configures the first that fits): discoveredCapabilities is then the headphones'
+/// whole offer. NO before, and again from each new DISCOVER (a renegotiation) until its sweep is done.
+@property(readonly) BOOL discoveryComplete;
 /// YES once this session dropped macOS's link (closeConnection in the takeover); never for the test inits. A failure
 /// before that (e.g. HBErrorPrivateAPIUnavailable) leaves the headphones with macOS: there is nothing to wait for.
 @property(readonly) BOOL tookOver;
@@ -257,8 +261,8 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// signaling-open attempts (up to maxOpenAttempts, openRetryInterval apart): when the baseband link is down,
 /// openConnection and wait for it (connectionComplete or isConnected, at most 10 s); then open PSM 0x19 with a
 /// signalingOpenTimeout deadline (a channel arriving after its deadline is closed). Then DISCOVER,
-/// GET_CAPABILITIES until a sink offers `codec` at sfBit in its channel mode (each endpoint's codec is logged),
-/// SET_CONFIGURATION with `codec` at sfBit, OPEN, transport, START.
+/// GET_CAPABILITIES on every free sink endpoint (each endpoint's codec is logged), SET_CONFIGURATION with `codec` at
+/// sfBit on the first that offers it in its channel mode, OPEN, transport, START.
 /// A reject of the last three restarts the negotiation (see negotiationRetryInterval). Only from Idle.
 - (void)startWithCodec:(HBCodecConfig *)codec sampleRateBit:(uint8_t)sfBit;
 /// LDAC stereo: startWithCodec:HBCodecConfig.ldac sampleRateBit:sfBit.
@@ -277,9 +281,9 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// negotiated one.
 - (void)reconfigureWithSampleRateBit:(uint8_t)sfBit;
 /// Switches the running stream to another codec (e.g. LDAC -> aptX HD) at sfBit without giving the headphones back
-/// to macOS: the delegate sees Suspended, then CLOSE, DISCOVER, GET_CAPABILITIES until a sink offers `codec` at sfBit,
-/// SET_CONFIGURATION, OPEN, a new transport from the helper, START, and Streaming again — the reconfigure's reopen
-/// path, no takeover, no restoreHook. No sink offering it -> Failed HBErrorNoHiResCodec (restoring as any failure
+/// to macOS: the delegate sees Suspended, then CLOSE, DISCOVER, GET_CAPABILITIES on every free sink, then on the
+/// first offering `codec` at sfBit SET_CONFIGURATION, OPEN, a new transport from the helper, START, and Streaming
+/// again — the reconfigure's reopen path, no takeover, no restoreHook. No sink offering it -> Failed HBErrorNoHiResCodec (restoring as any failure
 /// after a takeover does). The same codec as now is a plain reconfigureWithSampleRateBit:. Ignored outside
 /// Streaming, while busy, or when the codec cannot run at sfBit.
 - (void)switchToCodec:(HBCodecConfig *)codec sampleRateBit:(uint8_t)sfBit NS_SWIFT_NAME(switchCodec(to:sampleRateBit:));

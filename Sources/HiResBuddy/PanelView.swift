@@ -149,7 +149,7 @@ struct PanelView: View {
     private func statsBlock(_ s: StreamStats) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             // aptX HD is constant-bitrate: its nominal rate (576 kbps at 48 kHz); LDAC: what is measured on the wire.
-            let kbps = s.codecName == CodecKind.aptxHD.displayName ? s.nominalBitrateKbps : s.bitrateKbps
+            let kbps = s.codec == .aptxHD ? s.nominalBitrateKbps : s.bitrateKbps
             Text("\(s.codecName) · \(Self.khz(s.sampleRate)) kHz · \(kbps) kbps").font(.callout.monospacedDigit())
             Group {
                 Text("Пакеты: \(s.packets)   Провалы: \(s.dropEvents)")

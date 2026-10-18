@@ -20,8 +20,10 @@ public struct StreamStats: Sendable {
     /// PCM frames (per channel) thrown away: drained unencoded while suspended, or trimmed from the head of the
     /// send queue by its cap.
     public var discardedFrames: Int
-    /// The codec being streamed, for the status line («LDAC», «aptX HD»).
-    public var codecName: String = "LDAC"
+    /// The codec being streamed.
+    public var codec: CodecKind = .ldac
+    /// For the status line: «LDAC», «aptX HD».
+    public var codecName: String { codec.displayName }
     /// The codec's nominal bitrate: aptX HD's fixed rate (576 kbps at 48 kHz), LDAC's for the quality in use.
     public var nominalBitrateKbps: Int = 0
     /// Quality is picked by `AutoQualityController` (`QualityMode.auto`).
@@ -49,7 +51,8 @@ public protocol RateFollowingSource: AnyObject {
     var onRateChange: ((Int) -> Void)? { get set }
     /// Keeps the source within `rates` (Hz) — the codec's: a rate outside them is brought back to 48 kHz (aptX HD
     /// under an 88.2/96 kHz player), reported through `onRateChange` when it changes the source's rate.
-    func limitRates(to rates: Set<Int>)
+    /// Throws when the source cannot be brought within them before it starts.
+    func limitRates(to rates: Set<Int>) throws
 }
 
 public extension PCMSource {
@@ -125,6 +128,11 @@ public final class Streamer {
     /// (`StreamFailure`, or HBErrorDomain/HBErrorSinkDisconnected for a dead transport); a `.streaming` that the
     /// failure cut short is not reported.
     public var onStateChange: ((HBSessionState, Error?) -> Void)?
+    /// The codec changed without a `switchCodec(to:)` call returning it: a switch the session could not start was
+    /// reverted (the old codec), or its one retry worked (the new codec).
+    public var onCodecChange: ((CodecKind) -> Void)?
+    /// How long a switch the session could not start waits before its one retry.
+    var codecRetryDelay: TimeInterval = 1
 
     private let session: HBAVDTPSession
     /// The codec the stream should run: the start codec, then whatever `switchCodec(to:)` last asked for.
@@ -160,7 +168,7 @@ public final class Streamer {
         self.makeLinkSampler = makeLinkSampler
         stats = StreamStats(packets: 0, dropEvents: 0, bitrateKbps: 0, sampleRate: self.sampleRate.rawValue,
                             quality: quality, uptime: 0, bufferSeconds: 0, writeErrors: 0,
-                            backpressureTicks: 0, inputOverflows: 0, discardedFrames: 0, codecName: codec.displayName)
+                            backpressureTicks: 0, inputOverflows: 0, discardedFrames: 0, codec: codec)
         if self.sampleRate != sampleRate {
             log.info("\(codec.displayName, privacy: .public) cannot run at \(sampleRate.rawValue) Hz: starting at \(self.sampleRate.rawValue) Hz")
         }
@@ -217,25 +225,51 @@ public final class Streamer {
     /// the queue, makes the new encoder (LDAC at hq under Auto, else at the manual quality), and has the session close
     /// and renegotiate the stream on the same link (`switchToCodec:sampleRateBit:` — no takeover, no restore); sending
     /// resumes on the new transport when the session is Streaming again (RTP sequence numbers and timestamps continue).
-    /// Before Streaming, or while the session is busy, the codec is stored and applied at the next Streaming.
+    /// Before the stream has started the codec is stored and applied at the first Streaming. Once streaming, a session
+    /// that cannot start the switch now (busy renegotiating, suspended) reverts `codec` at once (`onCodecChange`) and
+    /// the switch is tried once more after `codecRetryDelay`; if that works, `onCodecChange` reports the new codec.
     /// The sink not offering the codec fails the session (HBErrorNoHiResCodec).
     public func switchCodec(to kind: CodecKind) {
-        guard kind != codec else { return }
-        log.info("codec \(self.codec.displayName, privacy: .public) → \(kind.displayName, privacy: .public)")
-        codec = kind
-        sampleRate = kind.cappedRate(sampleRate)
-        applyIfNeeded()
+        switchCodec(to: kind, retryLeft: true)
     }
 
-    /// Brings the engine and the session to `codec` and `sampleRate` when the session can take it now.
-    private func applyIfNeeded() {
-        guard failure == nil, let engine, engine.isRunning, session.state == .streaming, !session.reconfiguring
-        else { return }
+    private func switchCodec(to kind: CodecKind, retryLeft: Bool) {
+        guard kind != codec, failure == nil else { return }
+        log.info("codec \(self.codec.displayName, privacy: .public) → \(kind.displayName, privacy: .public)")
+        let (previous, previousRate) = (codec, sampleRate)
+        codec = kind
+        sampleRate = kind.cappedRate(sampleRate)
+        guard let engine, engine.isRunning else { return }   // not streaming yet: applied at the first Streaming
+        if applyIfNeeded() {
+            if !retryLeft { onCodecChange?(kind) }            // the retry worked: the caller had seen the revert
+            return
+        }
+        codec = previous
+        sampleRate = previousRate
+        guard retryLeft else {
+            log.error("codec switch to \(kind.displayName, privacy: .public) still not possible: staying on \(previous.displayName, privacy: .public)")
+            return
+        }
+        log.info("session busy: codec stays \(previous.displayName, privacy: .public), retrying in \(self.codecRetryDelay) s")
+        onCodecChange?(previous)
+        DispatchQueue.main.asyncAfter(deadline: .now() + codecRetryDelay) { [weak self] in
+            MainActor.assumeIsolated { self?.switchCodec(to: kind, retryLeft: false) }
+        }
+    }
+
+    /// Brings the engine and the session to `codec` and `sampleRate` when the session can take it now. NO only when a
+    /// codec change is due and the session cannot start it now (a rate change is then simply applied at the next
+    /// Streaming).
+    @discardableResult
+    private func applyIfNeeded() -> Bool {
+        guard failure == nil, let engine, engine.isRunning else { return true }
+        let codecDue = engine.queue.sync { engine.codecKind } != codec
+        guard session.state == .streaming, !session.reconfiguring else { return !codecDue }
         let target = sampleRate, kind = codec
         let (currentKind, currentRate, currentQuality) = engine.queue.sync {
             (engine.codecKind, engine.sampleRate, engine.currentQuality)
         }
-        guard kind != currentKind || target.rawValue != currentRate else { return }
+        guard kind != currentKind || target.rawValue != currentRate else { return true }
         let newCodec = kind != currentKind
         let encoder: any AudioCodec
         do {
@@ -243,23 +277,24 @@ public final class Streamer {
             encoder = try makeCodec(kind, target, q)
         } catch {
             fail(StreamFailure.encoderFailed(error))
-            return
+            return true
         }
         beforeEncoderInstall?()
         let bit = target.avdtpBit
         if newCodec {
             session.switchCodec(to: kind.config, sampleRateBit: bit)
-            guard session.reconfiguring else { return }   // busy: next time
+            guard session.reconfiguring else { return false }   // not started: the caller reverts
         } else if session.negotiatedSampleRateBit != bit {
             session.reconfigure(withSampleRateBit: bit)
-            guard session.reconfiguring || session.negotiatedSampleRateBit == bit else { return }   // busy: next time
+            guard session.reconfiguring || session.negotiatedSampleRateBit == bit else { return true }   // busy: next time
         }
         // The session pauses us (Suspended) and resumes us (Streaming); pausing here already keeps old packets from
         // reaching the sink after SUSPEND/CLOSE, and new ones from going out before it is renegotiated.
         engine.queue.sync { engine.switchEncoder(encoder, sampleRate: target.rawValue) }
         if !session.reconfiguring { engine.queue.sync { engine.setPaused(false) } }   // nothing to renegotiate
         stats.sampleRate = target.rawValue
-        stats.codecName = kind.displayName
+        stats.codec = kind
+        return true
     }
 
     /// Stops the source and the writer, then hands the headphones back to macOS (Closed arrives via onStateChange).
@@ -708,7 +743,7 @@ private final class StreamEngine: @unchecked Sendable {
             backpressureTicks: backpressureTicks,
             inputOverflows: input.overflows,
             discardedFrames: discardedFrames,
-            codecName: encoder.kind.displayName,
+            codec: encoder.kind,
             nominalBitrateKbps: encoder.nominalBitrateKbps,
             autoQuality: autoQuality != nil,
             backlogBytes: lastBacklog)

@@ -29,6 +29,9 @@ public final class AudioCapture: PCMSource, RateFollowingSource {
     static let streamableRates: Set<Int> = [44_100, 48_000, 88_200, 96_000]
     /// The rates the stream can carry now (`limitRates`).
     private var allowedRates = AudioCapture.streamableRates
+    /// A device rate the stream could carry but the codec limit could not (e.g. 96 kHz under aptX HD), and the rate set
+    /// instead: put back when the limit is lifted, and on `stop`, if the device is still at the forced rate.
+    private var limitOverride: (original: Float64, forced: Float64)?
     private var rateListener: AudioObjectPropertyListenerBlock?
     private var failureHandler: (@MainActor (any Error) -> Void)?
     private var ioProcID: AudioDeviceIOProcID?
@@ -91,21 +94,57 @@ public final class AudioCapture: PCMSource, RateFollowingSource {
         return (deviceRate > 96_000 && allowed.contains(96_000) ? 96_000 : 48_000, true)
     }
 
+    /// The device rate to put back for `override` once the limit is `allowed`, given the device is at `deviceRate`:
+    /// the original when it is allowed again and the device is still at the forced rate (else the player has moved on).
+    static func rateToRestore(_ override: (original: Float64, forced: Float64)?, allowed: Set<Int>,
+                              deviceRate: Float64) -> Float64? {
+        guard let override, allowed.contains(Int(override.original)), deviceRate == override.forced else { return nil }
+        return override.original
+    }
+
     /// Keeps the captured rate within `rates` (Hz; the codec's, e.g. aptX HD's 44.1/48 kHz): a device rate outside
-    /// them is set to 48 000 (96 000 above 96 kHz when allowed). While capturing the change goes through
-    /// `onRateChange` as any rate change; before `start`, `sampleRate` is updated directly.
-    public func limitRates(to rates: Set<Int>) {
+    /// them is set to 48 000 (96 000 above 96 kHz when allowed); a rate it replaced is put back when a later call lifts
+    /// the limit (and on `stop`). While capturing the change goes through `onRateChange` as any rate change (a failure
+    /// through `onFailure`); before `start`, `sampleRate` follows the device and a rate that cannot be set throws.
+    public func limitRates(to rates: Set<Int>) throws {
         let allowed = rates.intersection(Self.streamableRates)
         allowedRates = allowed.isEmpty ? Self.streamableRates : allowed
+        restoreOverriddenRate()
         if ioProcID != nil { return rateChanged() }
-        guard let current = Self.nominalRate(device) else { return }
+        guard let current = Self.nominalRate(device) else { throw HBError.coreAudio(kAudioHardwareUnspecifiedError) }
         let (rate, setDevice) = Self.followRate(deviceRate: current, allowed: allowedRates)
         if setDevice, current != Float64(rate) {
             log.info("device rate \(current) Hz cannot be streamed: setting \(rate) Hz")
-            let status = Self.setNominalRate(device, Float64(rate))
-            if status != noErr { log.error("cannot set the sample rate to \(rate) Hz (status \(status))") }
+            try force(rate, from: current)
         }
-        sampleRate = rate
+        sampleRate = rate   // only once the device is there
+    }
+
+    /// Sets the device to `rate` and checks it took; remembers `actual` when only the codec limit forced the change.
+    private func force(_ rate: Int, from actual: Float64) throws {
+        let status = Self.setNominalRate(device, Float64(rate))
+        guard status == noErr, Self.nominalRate(device) == Float64(rate) else {
+            let error = HBError.sampleRateChanged(expected: Float64(rate), actual: actual)
+            log.error("cannot set the sample rate: \(String(describing: error), privacy: .public) (status \(status))")
+            throw error
+        }
+        if !Self.followRate(deviceRate: actual).setDevice, limitOverride == nil {
+            limitOverride = (actual, Float64(rate))
+        }
+    }
+
+    /// Puts back the rate the codec limit replaced, when the limit allows it again (or `stop` passes everything).
+    private func restoreOverriddenRate(allowing allowed: Set<Int>? = nil) {
+        guard let override = limitOverride, let deviceRate = Self.nominalRate(device) else { return }
+        guard let original = Self.rateToRestore(override, allowed: allowed ?? allowedRates, deviceRate: deviceRate) else {
+            if deviceRate != override.forced || allowed != nil { limitOverride = nil }   // the player moved on, or stopped
+            return
+        }
+        limitOverride = nil
+        log.info("codec limit lifted: putting the device back to \(original) Hz")
+        let status = Self.setNominalRate(device, original)
+        if status != noErr { log.error("cannot put the sample rate back to \(original) Hz (status \(status))") }
+        // capturing: the rate listener reports it (onRateChange); before start: limitRates re-reads the device
     }
 
     /// Main queue: the device's nominal rate changed (or may have, at start).
@@ -114,11 +153,8 @@ public final class AudioCapture: PCMSource, RateFollowingSource {
         let (rate, setDevice) = Self.followRate(deviceRate: actual, allowed: allowedRates)
         if setDevice {
             log.info("device rate \(actual) Hz cannot be streamed: setting \(rate) Hz")
-            let status = Self.setNominalRate(device, Float64(rate))
-            if status != noErr || Self.nominalRate(device) != Float64(rate) {
-                let error = HBError.sampleRateChanged(expected: Float64(rate), actual: actual)
-                log.error("cannot set the sample rate: \(String(describing: error), privacy: .public) (status \(status))")
-                lastError = error
+            do { try force(rate, from: actual) } catch {
+                lastError = error as? HBError
                 if let failureHandler { MainActor.assumeIsolated { failureHandler(error) } }
                 return
             }
@@ -177,6 +213,7 @@ public final class AudioCapture: PCMSource, RateFollowingSource {
 
     /// Returns once the IOProc has stopped; the sink is not called afterwards.
     public func stop() {
+        restoreOverriddenRate(allowing: Self.streamableRates)
         if let listener = rateListener {
             var address = Self.rateAddress
             AudioObjectRemovePropertyListenerBlock(device, &address, DispatchQueue.main, listener)

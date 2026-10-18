@@ -5,11 +5,13 @@ LDAC and aptX HD Bluetooth audio output for macOS.
 macOS only sends audio to Bluetooth headphones as SBC or AAC. This project streams any app's audio
 to LDAC or aptX HD headphones from a menu bar app — a thing macOS itself can't do.
 
-**Status: stage 1 done — menu bar app.** `HiRes Buddy.app` lives in the menu bar: a "Hi-Res (LDAC)"
-toggle sends everything the Mac plays to the selected headphones over LDAC 48 kHz, quality
-990/660/330 kbps switches on the fly, the panel shows the stream stats (bitrate, packets, drops,
-uptime, buffer). Switching off (or quitting) hands the headphones back to macOS (AAC/SBC) and puts the
-previous output back. Tested on Sony WH-1000XM4, macOS 15 / Apple Silicon. Design:
+**Status: stage 2 in progress — menu bar app with Auto quality, rate following and aptX HD.**
+`HiRes Buddy.app` lives in the menu bar: a «Hi-Res» toggle sends everything the Mac plays to the selected
+headphones over LDAC or aptX HD, at the rate the player sets (LDAC 44.1–96 kHz, aptX HD 44.1/48 kHz); LDAC
+quality is 990/660/330 kbps or «Авто» and switches on the fly, the panel shows the stream stats (codec,
+rate, bitrate, packets, drops, uptime, buffer); see [Codecs, quality, sample rate](#codecs-quality-sample-rate).
+Switching off (or quitting) hands the headphones back to macOS (AAC/SBC) and puts the previous output back.
+Tested on Sony WH-1000XM4 (LDAC), macOS 15 / Apple Silicon; aptX HD awaits its first hardware check. Design:
 [`docs/superpowers/specs/2026-10-16-hires-buddy-design.md`](docs/superpowers/specs/2026-10-16-hires-buddy-design.md).
 
 ## Build and run
@@ -88,9 +90,8 @@ nothing tries to page them.
   list shows «LDAC не проверено» until the first stream. A stream remembers the codecs it saw; one whose
   free endpoints have neither LDAC nor aptX HD says «Наушники не поддерживают Hi-Res кодеки» and the panel
   keeps that as a hint, but the toggle stays available for a retry. When every endpoint is busy (e.g.
-  another host), nothing is remembered. The session stops asking at the first endpoint with the codec it
-  wants, so a codec listed after it may stay unknown (no picker) until a stream with the other codec or a
-  failed one has seen all endpoints.
+  another host), nothing is remembered. Every stream asks all free endpoints for their codecs before
+  configuring one (one extra round trip each), so what is remembered is the headphones' whole offer.
 - **aptX HD is not yet confirmed on hardware.** The encoder matches FFmpeg bit for bit and the negotiation
   follows bluez/Android; the first check is HUAWEI FreeBuds Pro 4 (whether they offer aptX HD to a Mac at
   all is part of the check).

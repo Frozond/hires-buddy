@@ -113,7 +113,7 @@ public final class SessionController: ObservableObject {
         case _ where isReturningHeadphones: return "Возвращаю наушники системе…"
         case .off: return selected?.isConnected == true ? "Подключены · системный звук macOS" : "Не подключены"
         case .connecting: return "Подключаю \(codec.displayName)…"
-        case .streaming: return "\(stats?.codecName ?? "LDAC") · поток идёт"
+        case .streaming: return "\(stats?.codecName ?? codec.displayName) · поток идёт"
         }
     }
 
@@ -270,6 +270,11 @@ public final class SessionController: ObservableObject {
         do { capture = try makeCapture() } catch {
             return fail("Устройство HiRes Buddy недоступно — переустановите драйвер (\(error))")
         }
+        // Start at the rate the player has set (AudioCapture already brought it into 44.1–96 kHz), within the codec's.
+        let rateSource = capture as? RateFollowingSource
+        do { try rateSource?.limitRates(to: codec.supportedRates) } catch {
+            return fail("Не удалось перевести HiRes Buddy на частоту \(codec.displayName) (\(error))")
+        }
         guard let device = IOBluetoothDevice(addressString: target.id) else { return fail("Неверный адрес \(target.id)") }
         guard let output = switcher.deviceID(named: AudioCapture.deviceName) else {
             return fail("Устройство HiRes Buddy пропало — переустановите драйвер")
@@ -282,15 +287,17 @@ public final class SessionController: ObservableObject {
         let session = makeSession(device)
         self.session = session
         self.capture = capture
-        // Start at the rate the player has set (AudioCapture already brought it into 44.1–96 kHz), within the codec's.
-        let rateSource = capture as? RateFollowingSource
-        rateSource?.limitRates(to: codec.supportedRates)
         let rate = rateSource.flatMap { LDACSampleRate(rawValue: $0.sampleRate) } ?? .hz48000
         let streamer = Streamer(session: session, codec: codec, sampleRate: rate, quality: quality)
         // Auto is LDAC's: under aptX HD the Streamer keeps the mode without acting on it (nothing is persisted).
         streamer.qualityMode = qualityMode
         streamer.onStats = { [weak self] in self?.stats = $0 }
         streamer.onStateChange = { [weak self] state, err in self?.sessionChanged(state, err) }
+        // A switch the session could not start was reverted (or its retry worked): the picker follows.
+        streamer.onCodecChange = { [weak self, weak streamer] kind in
+            guard let self, let streamer, self.streamer === streamer else { return }
+            self.codec = kind
+        }
         self.streamer = streamer
         // The player switched the rate (e.g. per track): the stream follows (the panel's stats show the new rate).
         (capture as? RateFollowingSource)?.onRateChange = { [weak self, weak streamer] hz in
@@ -364,9 +371,10 @@ public final class SessionController: ObservableObject {
         case .streaming:
             if phase == .connecting { phase = .streaming }
             if let rates = session?.discoveredLDACRates, rates != 0 { rememberLDACRates(rates, for: address) }
-            // GET_CAPABILITIES stops at the first endpoint with the codec asked for: merge, do not forget the rest.
-            if let session { rememberCaps(CodecCapabilities(discovered: session.discoveredCapabilities), for: address,
-                                          replacing: false) }
+            // Every free endpoint was asked before SET_CONFIGURATION: the discovery is the headphones' whole offer.
+            if let session, session.discoveryComplete {
+                rememberCaps(CodecCapabilities(discovered: session.discoveredCapabilities), for: address)
+            }
         case .closed:
             log.info("session closed")
             if phase != .stopping { phase = .error("Наушники закрыли поток") }   // not asked for: say so
@@ -376,10 +384,10 @@ public final class SessionController: ObservableObject {
             let streamedCodec = streamer?.codec ?? codec
             // "No LDAC" only when free sink endpoints answered and none had it; all in use says nothing.
             var offered: CodecCapabilities?
-            if Self.isNoHiResCodec(err), let session, session.discoveredSinkCount > 0 {
+            if Self.isNoHiResCodec(err), let session, session.discoveredSinkCount > 0, session.discoveryComplete {
                 // every free endpoint was asked: what they offered is the whole picture
                 let caps = CodecCapabilities(discovered: session.discoveredCapabilities)
-                rememberCaps(caps, for: address, replacing: true)
+                rememberCaps(caps, for: address)
                 offered = caps
                 if session.discoveredLDACRates == 0 { rememberLDACRates(0, for: address) }
             }
@@ -522,7 +530,10 @@ public final class SessionController: ObservableObject {
         guard let streamer, phase == .streaming || phase == .connecting else { return }
         log.info("codec → \(self.codec.displayName, privacy: .public) while streaming: renegotiating on the same link")
         streamer.switchCodec(to: codec)
-        (capture as? RateFollowingSource)?.limitRates(to: codec.supportedRates)
+        // capturing: a rate that cannot be set is reported through the source's onFailure, not thrown
+        do { try (capture as? RateFollowingSource)?.limitRates(to: codec.supportedRates) } catch {
+            log.error("cannot hold the capture within \(self.codec.displayName, privacy: .public)'s rates: \(error)")
+        }
     }
 
     /// The codecs cached for an address, if a session has learned them.
@@ -534,20 +545,9 @@ public final class SessionController: ObservableObject {
         defaults.data(forKey: Keys.codecCaps(address)).flatMap { try? JSONDecoder().decode(CodecCapabilities.self, from: $0) }
     }
 
-    /// `replacing`: a complete answer (every free endpoint asked). Otherwise each codec found replaces what was cached
-    /// for it, and codecs not seen keep their cached value.
-    private func rememberCaps(_ found: CodecCapabilities, for address: String, replacing: Bool) {
-        guard !address.isEmpty else { return }
-        let old = cachedCaps(address)
-        var caps = found
-        if !replacing, let old {
-            if caps.ldacRates == 0 { caps.ldacRates = old.ldacRates }
-            if caps.aptxHDRates == 0 {
-                caps.aptxHDRates = old.aptxHDRates
-                caps.aptxHDChannels = old.aptxHDChannels
-            }
-        }
-        guard caps != old, let data = try? JSONEncoder().encode(caps) else { return }
+    /// Replaces the cached capabilities with a complete discovery (`HBAVDTPSession.discoveryComplete`).
+    private func rememberCaps(_ caps: CodecCapabilities, for address: String) {
+        guard !address.isEmpty, caps != cachedCaps(address), let data = try? JSONEncoder().encode(caps) else { return }
         defaults.set(data, forKey: Keys.codecCaps(address))
         log.info("codecs for \(address, privacy: .public): \(caps.available.map(\.displayName).joined(separator: ", "), privacy: .public) (LDAC 0x\(String(caps.ldacRates, radix: 16), privacy: .public), aptX HD 0x\(String(caps.aptxHDRates, radix: 16), privacy: .public))")
         if selected?.id == address { availableCodecs = caps.available }

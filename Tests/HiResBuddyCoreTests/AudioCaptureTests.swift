@@ -12,6 +12,15 @@ final class AudioCaptureTests: XCTestCase {
         XCTAssertTrue(AudioCapture.followRate(deviceRate: 96_000, allowed: CodecKind.ldac.supportedRates) == (96_000, false))
     }
 
+    func testRateOverriddenByTheCodecLimitIsPutBackWhenLifted() {
+        let override = (original: 96_000.0, forced: 48_000.0)
+        let ldac = CodecKind.ldac.supportedRates, aptx = CodecKind.aptxHD.supportedRates
+        XCTAssertEqual(AudioCapture.rateToRestore(override, allowed: ldac, deviceRate: 48_000), 96_000)
+        XCTAssertNil(AudioCapture.rateToRestore(override, allowed: aptx, deviceRate: 48_000), "still limited")
+        XCTAssertNil(AudioCapture.rateToRestore(override, allowed: ldac, deviceRate: 44_100), "the player moved on")
+        XCTAssertNil(AudioCapture.rateToRestore(nil, allowed: ldac, deviceRate: 48_000))
+    }
+
     func testCaptureDeliversSilenceWhenNothingPlays() throws {
         try XCTSkipIf(OutputDeviceSwitcher().deviceID(named: AudioCapture.deviceName) == nil,
                       "\(AudioCapture.deviceName) driver not installed")

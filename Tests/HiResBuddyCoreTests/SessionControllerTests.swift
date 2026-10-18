@@ -487,9 +487,29 @@ final class SessionControllerTests: XCTestCase {
         h.recorder.sessions[0].aptxChannels = 0x02
         h.recorder.sessions[0].move(to: .streaming)
         XCTAssertEqual(h.controller.availableCodecs, [.ldac, .aptxHD])
+        XCTAssertTrue(h.controller.showsCodecPicker, "LDAC first, aptX HD later: both seen, the picker shows")
         let data = h.defaults.data(forKey: "codecCaps.\(xm4.id)")
         XCTAssertEqual(data.flatMap { try? JSONDecoder().decode(CodecCapabilities.self, from: $0) },
                        CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.controller.phase == .off })
+    }
+
+    func testCodecCapsAreReplacedOnlyByACompleteDiscovery() async {
+        let h = Harness()
+        h.cacheCaps(CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        let session = h.recorder.sessions[0]
+        session.rates = 0x3C                                // the headphones no longer offer aptX HD
+        session.complete = false                            // … but not every endpoint answered: nothing learned
+        session.move(to: .streaming)
+        XCTAssertEqual(h.controller.availableCodecs, [.ldac, .aptxHD])
+        session.complete = true
+        session.move(to: .streaming)                        // e.g. back from a reconfigure: a complete discovery
+        XCTAssertEqual(h.controller.availableCodecs, [.ldac], "replaced, not merged")
         h.link.connected = [false, true]
         h.controller.setEnabled(false)
         h.directory.devices.append(xm4Output)
@@ -539,6 +559,33 @@ final class SessionControllerTests: XCTestCase {
         await spin(until: { h.controller.phase == .off })
     }
 
+    func testCodecSwitchThatCannotStartIsReverted() async {
+        let h = Harness()
+        h.cacheCaps(CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        let session = h.recorder.sessions[0]
+        session.move(to: .streaming)
+        session.refusesSwitch = true
+        h.controller.streamer?.codecRetryDelay = 0.1
+        h.controller.codec = .aptxHD
+        XCTAssertEqual(h.controller.codec, .ldac, "the picker goes back")
+        XCTAssertEqual(h.defaults.string(forKey: "codec.\(xm4.id)"), "ldac")
+        XCTAssertEqual(h.capture.limits.last, [44_100, 48_000, 88_200, 96_000], "the capture keeps LDAC's rates")
+        await spin(until: { false }, timeout: 0.3)          // the one retry fails too
+        XCTAssertEqual(h.controller.codec, .ldac)
+        XCTAssertEqual(h.controller.phase, .streaming)
+        session.refusesSwitch = false
+        h.controller.codec = .aptxHD                        // the user tries again later: it works
+        XCTAssertEqual(session.switchedCodecs.map(\.isAptXHD), [true])
+        session.move(to: .streaming)
+        XCTAssertEqual(h.controller.codec, .aptxHD)
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.controller.phase == .off })
+    }
+
     func testCodecFallbackToAptXHDWhenLDACMissing() async {
         let h = Harness()
         h.controller.refreshHeadphones()
@@ -564,6 +611,9 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertEqual(h.controller.codec, .aptxHD)
         XCTAssertNil(h.defaults.string(forKey: "codec.\(xm4.id)"), "an automatic fallback is not a user choice")
         XCTAssertEqual(h.capture.limits.last, [44_100, 48_000])
+        second.sinkCount = 3                                // the aptX HD session sees the same endpoints
+        second.aptxRates = 0x30
+        second.aptxChannels = 0x02
         second.move(to: .streaming)
         XCTAssertEqual(h.controller.phase, .streaming)
         XCTAssertEqual(h.controller.streamer?.stats.codecName, "aptX HD")
@@ -601,6 +651,7 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertEqual(h.capture.limits, [[44_100, 48_000]])
         XCTAssertEqual(session.startedBit, LDACSampleRate.hz48000.avdtpBit)
         session.move(to: .streaming)
+        XCTAssertEqual(h.controller.statusLine, "aptX HD · поток идёт", "before the first stats: the chosen codec")
         h.capture.changeRate(to: 96_000)                    // even if the source reported it, the stream stays at 48
         XCTAssertEqual(session.reconfiguredBits, [])
         XCTAssertEqual(h.controller.streamer?.sampleRate, .hz48000)
@@ -1013,6 +1064,9 @@ private final class FakeSession: HBAVDTPSession {
     private(set) var switchedCodecs: [HBCodecConfig] = []
     var aptxRates: UInt8 = 0
     var aptxChannels: UInt8 = 0
+    /// Every free endpoint answered GET_CAPABILITIES (the real session asks them all before configuring).
+    var complete = true
+    override var discoveryComplete: Bool { complete }
     private var busy = false
     override var reconfiguring: Bool { busy }
     override var discoveredCapabilities: [String: NSNumber] {
@@ -1027,8 +1081,12 @@ private final class FakeSession: HBAVDTPSession {
         move(to: .connecting)
     }
 
+    /// The session cannot start a codec switch (busy).
+    var refusesSwitch = false
+
     /// As the real session: Suspended at once (CLOSE); the test moves it on to Streaming (renegotiated).
     override func switchCodec(to codec: HBCodecConfig, sampleRateBit sfBit: UInt8) {
+        guard !refusesSwitch else { return }
         switchedCodecs.append(codec)
         negotiatedBit = sfBit
         busy = true
