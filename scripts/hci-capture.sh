@@ -24,18 +24,31 @@ fi
 if [ "$dur" -gt 0 ]; then when="$dur s"; else when="until Ctrl-C"; fi
 echo "Writing $log ($when)"
 # log(1) block-buffers into a file, so the tail of the capture only appears once it is stopped
-# gracefully: we send it SIGINT after a 1 s pause instead of killing it hard.
+# gracefully: after a 1 s pause we send it SIGINT (SIGTERM after 3 s more if it is still alive).
+# A background job of a non-interactive shell starts with SIGINT ignored, hence the subshell
+# (see below) that resets the dispositions before exec.
 pred='(subsystem == "com.apple.bluetooth") OR (subsystem == "HiResBuddy")'
-log stream --style compact --info --predicate "$pred" > "$log" &
+# (bash cannot un-ignore a signal that was ignored on entry, so the reset is done by perl)
+/usr/bin/perl -e '$SIG{INT} = $SIG{TERM} = "DEFAULT"; exec @ARGV' \
+  /usr/bin/log stream --style compact --info --predicate "$pred" > "$log" &
 pid=$!
-stop() { sleep 1; kill -INT "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; exit 0; }
-trap stop INT TERM
-if [ "$dur" -gt 0 ]; then
-  sleep "$dur" & wait $!
+sleeper=""
+finish() {
   trap - INT TERM
-  sleep 1; kill -INT "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+  [ -n "$sleeper" ] && kill "$sleeper" 2>/dev/null || true
+  sleep 1
+  kill -INT "$pid" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+trap 'finish; exit 0' INT TERM
+if [ "$dur" -gt 0 ]; then
+  sleep "$dur" & sleeper=$!
+  wait "$sleeper" || true
 else
   wait "$pid" || true
 fi
+finish
 echo "Done: $log"
 echo "Report: python3 $(dirname "$0")/hci-report.py $log"

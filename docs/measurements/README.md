@@ -34,11 +34,13 @@ opening its own A2DP connection), `acl-up/down`, `l2cap-up/down`, `sco-hfp`, `a2
 
 ## Stream window
 
-Metrics are counted inside the stream window. Start: an explicit `[app] streaming` line if present;
-otherwise the last `signaling attempt` / `LDAC endpoint` line (reported as "stream start (assumed from
-negotiation)"); otherwise `taking over`, then `enable:`. End: `disable` or `reconnect for system audio`,
-else the end of the log. `restore: link down` is an event (`app-restore`), not an end. With no app line at
-all the whole log is counted and the report says so.
+Metrics are counted inside the stream window. Start: an explicit `[app] streaming` line if one exists;
+otherwise the last `signaling attempt` / `LDAC endpoint` line of that stream's negotiation, meaning after
+its `enable:` / `taking over` and before the first `disable` / `reconnect for system audio` (the report
+labels this "stream start (assumed from negotiation)"); otherwise `taking over`, then `enable:`. End: the
+first `disable` or `reconnect for system audio` after the start, else the end of the log. `restore: link
+down` is an event (`app-restore`), not an end. With no app line at all the whole log is counted and the
+report says so.
 
 ## Metrics
 

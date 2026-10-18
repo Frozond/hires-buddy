@@ -1,0 +1,9 @@
+Timestamp               Ty Process[PID:TID]
+2026-10-18 15:00:00.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] enable: WH-1000XM4 38:18:4c:aa:bb:cc, ldac, quality auto
+2026-10-18 15:00:00.500 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] taking over: dropping the baseband link
+2026-10-18 15:00:01.000 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] signaling attempt 1/10: opening PSM 0x19
+2026-10-18 15:00:01.600 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] LDAC endpoint seid=3 rates=0x3c modes=0x07
+2026-10-18 15:00:02.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.A2DP] A2DP Latency = 180 ms (DelayReport from accessory 38:18:4c:aa:bb:cc)
+2026-10-18 15:00:20.000 Df bluetoothd[112:3a1f] [com.apple.bluetooth:Server.Audio] HFP LinkQualityReport: RSSI = -58
+2026-10-18 15:00:30.000 Df HiResBuddy[4021:9b2] [HiResBuddy:app] disable
+2026-10-18 15:00:30.500 Df HiResBuddy[4021:9b2] [HiResBuddy:avdtp] reconnect for system audio: status 0x0

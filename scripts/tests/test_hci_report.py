@@ -57,6 +57,20 @@ class HciReportTests(unittest.TestCase):
         self.assertAlmostEqual((r["stream_end"] - r["stream_start"]).total_seconds(), 18.0, places=2)
         self.assertTrue(all(e.t >= r["events"][0].t for e in r["events"]))
 
+    def testAttemptAfterDisableDoesNotMoveWindow(self):
+        r = run("late-attempt.log")
+        self.assertEqual(r["window_label"], "stream start (assumed from negotiation)")
+        self.assertAlmostEqual((r["stream_end"] - r["stream_start"]).total_seconds(), 8.0, places=2)
+        self.assertEqual(len(r["retries"]), 1)  # the one after disable is outside
+
+    def testCleanLogReportsNoRetries(self):
+        r = run("clean.log")
+        self.assertEqual(len(r["retries"]), 0)
+        self.assertIsNone(r["first_retry_s"])
+        self.assertEqual(r["other_device"], [])
+        self.assertIn("(AVDTP_Connect): 0", hci.render(r))
+        self.assertIn("none", hci.render(r))
+
 
 if __name__ == "__main__":
     unittest.main()

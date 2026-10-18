@@ -124,20 +124,28 @@ def analyse(events, addr=None):
         e.ours = e.addr is None or addr is None or e.addr == addr
     t0 = events[0].t if events else None
 
+    ENDS = ("app-disable", "app-sysaudio")
+
     def first(k): return next((e for e in events if e.kind == k), None)
-    def last(*ks): return next((e for e in reversed(events) if e.kind in ks), None)
+
+    # bound the search to this stream's own negotiation: from its enable/takeover
+    # up to the first end marker after that
+    begin = next((i for i, e in enumerate(events) if e.kind in ("app-enable", "app-takeover")), 0)
+    stop = next((i for i in range(begin, len(events)) if events[i].kind in ENDS), len(events))
+    nego = [e for e in events[begin:stop] if e.kind in ("app-attempt", "app-endpoint")]
     anchor = None
     if first("app-streaming"):
         anchor, label = first("app-streaming"), "stream start"
-    elif last("app-attempt", "app-endpoint"):
-        anchor, label = last("app-attempt", "app-endpoint"), "stream start (assumed from negotiation)"
+    elif nego:
+        anchor, label = nego[-1], "stream start (assumed from negotiation)"
     elif first("app-takeover"):
         anchor, label = first("app-takeover"), "stream start (assumed from takeover)"
     elif first("app-enable"):
         anchor, label = first("app-enable"), "stream start (assumed from enable)"
     if anchor:
         s = anchor.t
-        end = next((e for e in events if e.t > s and e.kind in ("app-disable", "app-sysaudio")), None)
+        ai = events.index(anchor)
+        end = next((e for e in events[ai + 1:] if e.kind in ENDS), None)
         stream_end = end.t if end else events[-1].t
         window_label = label
     else:
