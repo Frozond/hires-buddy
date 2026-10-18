@@ -70,3 +70,46 @@ measurement write-ups `YYYY-MM-DD-<device>.md` in this directory.
 
 Tests for the tooling: `scripts/test-tools.sh` (fixtures in `Tests/Fixtures/hci/` are synthetic,
 modelled on the real line formats).
+
+## Фаззинг и санитайзеры
+
+Code that reads bytes from the headphones, and the aptX HD encoder, run under libFuzzer; the whole XCTest suite
+runs under ThreadSanitizer and AddressSanitizer. Neither needs hardware.
+
+```
+scripts/fuzz.sh [seconds per target, default 60] [target...]
+scripts/test-sanitized.sh [thread|address ...]
+```
+
+Fuzz targets (`Tests/Fuzz/`, built by `scripts/fuzz.sh` with ASan + UBSan):
+
+| Target | What it feeds |
+|---|---|
+| `avdtp_parsers` | `+[HBAVDTP parseHeader:…]`, `parseDiscover:`, `parseCapabilities:into:`, `acceptResponseForCommand:`, and `HBCodecConfig` built from the same bytes (rate/mode accessors, `fitsEndpoint:`, SET_CONFIGURATION/RECONFIGURE payloads). |
+| `avdtp_session` | `HBAVDTPSession` (opener test init, fake signaling channel): a script of sink answers (optionally carrying the label/signal of the session's last command), sink commands, channel closes, app calls (suspend, resume, reconfigure, codec switch, stop) and main-queue turns with all deadlines at 0 s. |
+| `aptx_encode` | `aptx_hd_encode_block` and FFmpeg's encoder under it: any frame count (negative, 0, not a multiple of 4, several 1024-frame chunks), output buffers of exactly `out_cap` bytes, full-scale samples, state carried over 8 blocks; checks the documented return value. |
+
+Seeds are in `Tests/Fixtures/fuzz/<target>/` (written by `python3 -I scripts/fuzz-seeds.py` from the BTStream
+test vectors, i.e. the XM4 captures, and from session scripts that reach Streaming, reconfigure and the aptX HD
+path). The working corpus and logs go to `.build/fuzz/`. A crash is copied to `Tests/Fixtures/fuzz/crashes/` and
+the script exits 1; reproduce with `.build/fuzz/<target> <file>` (`HB_FUZZ_TRACE=1` prints the session log for
+`avdtp_session`).
+
+Toolchain notes (Xcode 16.3, Apple clang 17, Swift 6.1):
+
+- Xcode's clang instruments (`-fsanitize=fuzzer-no-link`) but does not ship the libFuzzer runtime
+  (`libclang_rt.fuzzer_osx.a`). `scripts/fuzz.sh` compiles with Xcode's clang and links the runtime from Homebrew's
+  llvm (`brew install llvm`) or `$FUZZER_LIB`. Building everything with Homebrew's clang does not work: its
+  Objective-C objects fail Xcode's linker (`invalid r_symbolnum`).
+- No Swift fuzz target: `Sources/HiResBuddyCore/AudioCodec.swift` has no byte parser (`CodecCapabilities` is built
+  from the session's discovered-capabilities dictionary), and `swiftc -sanitize=fuzzer` needs the same missing
+  runtime.
+- `swift test --sanitize=thread` and `--sanitize=address` (plus `undefined`) instrument the C and Objective-C
+  targets too (CAptX, CLDAC, BTStream); no extra `-Xcc` flags are needed. `scripts/test-sanitized.sh` uses separate
+  scratch paths (`.build/sanitize-<name>`) and fails on any sanitizer report, not only on test failures.
+- UBSan reports a left shift of a negative value in vendored libldac (`pack_store_ldac`, `pack_ldac.c`); it is
+  upstream AOSP code doing two's-complement packing, suppressed in `scripts/ubsan.supp` rather than patched.
+
+First run, 2026-10-18 (60 s per target, M-series Mac): `avdtp_parsers` 4.46 M execs, `avdtp_session` 512 k,
+`aptx_encode` 6.8 k (large blocks); no crashes, no sanitizer reports. TSan and ASan+UBSan: 219 tests passed,
+no reports (besides the suppressed libldac shift).

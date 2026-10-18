@@ -2,7 +2,7 @@
 # Tests for the measurement tooling (no Swift involved).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-bash -n scripts/hci-capture.sh
+bash -n scripts/hci-capture.sh scripts/fuzz.sh scripts/test-sanitized.sh
 python3 -I -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
 # Smoke tests: a SIGINT to the script's pid, a keyboard-style SIGINT to its whole process group and a

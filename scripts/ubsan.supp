@@ -1,0 +1,4 @@
+# UBSan suppressions for scripts/test-sanitized.sh (vendored code left as upstream ships it).
+# libldac (AOSP) packs negative spectrum values with `idata << (24-nbits)` and masks the result: a left shift of a
+# negative int, UB by the letter of C, two's-complement `lsl` in practice (clang, arm64). Not ours to patch.
+shift-base:third_party/libldac/src/pack_ldac.c
