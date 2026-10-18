@@ -44,9 +44,8 @@ public final class SessionController: ObservableObject {
 
     @Published public private(set) var phase: Phase = .off
     @Published public var headphones: [Headphones] = []
-    @Published public var selected: Headphones? {
-        didSet { if let selected { defaults.set(selected.id, forKey: Keys.address) } }
-    }
+    /// Not persisted by itself: an automatic pick must not become the user's choice. See `selectHeadphones`.
+    @Published public var selected: Headphones?
     @Published public var quality: LDACQuality {
         didSet {
             defaults.set(quality.rawValue, forKey: Keys.quality)
@@ -155,7 +154,14 @@ public final class SessionController: ObservableObject {
         }
         headphones = found
         let wanted = selected?.id ?? defaults.string(forKey: Keys.address)
+        // A saved address that is present wins even when disconnected; otherwise the first connected pair (not saved).
         selected = found.first { $0.id == wanted } ?? found.first { $0.isConnected } ?? found.first
+    }
+
+    /// The user's own choice (the Picker): selected and remembered across launches.
+    public func selectHeadphones(_ h: Headphones) {
+        selected = h
+        defaults.set(h.id, forKey: Keys.address)
     }
 
     // MARK: - Toggle

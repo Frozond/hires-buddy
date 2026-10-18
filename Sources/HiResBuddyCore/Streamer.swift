@@ -20,6 +20,8 @@ public struct StreamStats: Sendable {
     /// PCM frames (per channel) thrown away: drained unencoded while suspended, or trimmed from the head of the
     /// send queue by its cap.
     public var discardedFrames: Int
+    /// The codec being streamed, for the status line.
+    public var codecName: String = "LDAC"
 }
 
 /// Delivers interleaved stereo Float32 in blocks of any size, from any thread (also a real-time one: the

@@ -8,6 +8,38 @@ import LDACEncoder
 
 @MainActor
 final class SessionControllerTests: XCTestCase {
+    func testConnectedHeadphonesAreSelectedByDefault() {
+        let h = Harness(paired: [offline, xm4])
+        h.controller.refreshHeadphones()
+        XCTAssertEqual(h.controller.selected?.id, xm4.id)
+        XCTAssertNil(h.defaults.string(forKey: "headphoneAddress"), "an automatic pick is not persisted")
+    }
+
+    func testSavedSelectionWinsOverConnected() {
+        let h = Harness(paired: [offline, xm4])
+        h.defaults.set(offline.id, forKey: "headphoneAddress")
+        h.controller.refreshHeadphones()
+        XCTAssertEqual(h.controller.selected?.id, offline.id)
+        XCTAssertEqual(h.defaults.string(forKey: "headphoneAddress"), offline.id)
+    }
+
+    func testManualSelectionIsPersisted() {
+        let h = Harness(paired: [offline, xm4])
+        h.controller.refreshHeadphones()
+        h.controller.selectHeadphones(offline)
+        XCTAssertEqual(h.controller.selected?.id, offline.id)
+        XCTAssertEqual(h.defaults.string(forKey: "headphoneAddress"), offline.id)
+        h.controller.refreshHeadphones()
+        XCTAssertEqual(h.controller.selected?.id, offline.id, "the manual choice survives a refresh")
+    }
+
+    func testStreamStatsCodecNameDefaultsToLDAC() {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        XCTAssertEqual(h.controller.streamer?.stats.codecName, "LDAC")
+    }
+
     func testNoDeviceDisablesToggle() async {
         let h = Harness(paired: [])
         h.controller.refreshHeadphones()
@@ -392,6 +424,8 @@ private let xm4Output = AudioDeviceInfo(id: 2, uid: "94-DB-56-E1-43-75:output", 
 private let hiresBuddy = AudioDeviceInfo(id: 3, uid: "HiResBuddy_UID", name: "HiRes Buddy", isBuiltIn: false)
 /// As `pairedA2DPDevices` lists them: LDAC support unknown.
 private let xm4 = Headphones(id: "94-db-56-e1-43-75", name: "WH-1000XM4", isConnected: true, ldacSampleRates: nil)
+
+private let offline = Headphones(id: "11-22-33-44-55-66", name: "Old Buds", isConnected: false, ldacSampleRates: nil)
 
 /// A controller wired to fakes: the headphones' output is default at start and vanishes during the stream.
 @MainActor

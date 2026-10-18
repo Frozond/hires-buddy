@@ -13,13 +13,13 @@ struct PanelView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
-            Toggle("Hi-Res (LDAC)", isOn: Binding(get: { isOn }, set: { controller.setEnabled($0) }))
+            Toggle("Hi-Res", isOn: Binding(get: { isOn }, set: { controller.setEnabled($0) }))
                 .toggleStyle(.switch)
                 .disabled(isBusy || (!isOn && !controller.canEnable))
             if !isOn && !isBusy && !controller.canEnable { hint }
             if !isOn && !isBusy, let selected = controller.selected, selected.isConnected {
                 switch selected.ldacSampleRates {
-                case nil: Text("LDAC: не проверено").font(.caption).foregroundStyle(.secondary)
+                case nil: Text("Кодек определится при первом включении").font(.caption).foregroundStyle(.secondary)
                 case 0?: Text("Наушники не поддерживают LDAC (повторить попытку?)").font(.caption).foregroundStyle(.secondary)
                 default: EmptyView()
                 }
@@ -57,7 +57,7 @@ struct PanelView: View {
         switch controller.phase {
         case .off: return controller.selected?.isConnected == true ? "Подключены · системный звук macOS" : "Не подключены"
         case .connecting: return "Подключаю LDAC…"
-        case .streaming: return "LDAC · поток идёт"
+        case .streaming: return "\(controller.stats?.codecName ?? "LDAC") · поток идёт"
         case .stopping: return "Останавливаю…"
         case .error(let message): return message
         }
@@ -102,7 +102,7 @@ struct PanelView: View {
 
     private func statsBlock(_ s: StreamStats) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("LDAC · \(s.sampleRate / 1000) kHz · \(s.bitrateKbps) kbps").font(.callout.monospacedDigit())
+            Text("\(s.codecName) · \(s.sampleRate / 1000) kHz · \(s.bitrateKbps) kbps").font(.callout.monospacedDigit())
             Group {
                 Text("Пакеты: \(s.packets)   Провалы: \(s.dropEvents)")
                 Text("Аптайм: \(Self.uptime(s.uptime))   Буфер: \(String(format: "%.2f", s.bufferSeconds)) с")
@@ -115,7 +115,7 @@ struct PanelView: View {
     private var headphonePicker: some View {
         Picker("Наушники", selection: Binding(
             get: { controller.selected?.id },
-            set: { id in controller.selected = controller.headphones.first { $0.id == id } })) {
+            set: { id in if let h = controller.headphones.first(where: { $0.id == id }) { controller.selectHeadphones(h) } })) {
             if controller.headphones.isEmpty { Text("Нет сопряжённых наушников").tag(String?.none) }
             ForEach(controller.headphones) { h in
                 Text(Self.label(h)).tag(String?.some(h.id))
