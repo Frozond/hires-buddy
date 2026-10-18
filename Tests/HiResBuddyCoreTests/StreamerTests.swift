@@ -230,6 +230,69 @@ final class StreamerTests: XCTestCase {
     }
 
     /// Each RTP timestamp advances by the previous packet's LDAC frames × 128 samples (48 kHz).
+    func testRateChangeReconfiguresStream() throws {
+        let h = try Harness()
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq)
+        var states: [HBSessionState] = []
+        streamer.onStateChange = { state, _ in states.append(state) }
+        var reports: [StreamStats] = []
+        streamer.onStats = { reports.append($0) }
+        let source = SineSource(rate: 48000, seconds: 10, preroll: 0.3)
+        try streamer.start(source: source)
+        spin(1.2)
+        let before = h.reader.count
+        XCTAssertGreaterThan(before, 50)
+        source.switchRate(to: 96000)                        // the player went to 96 kHz
+        streamer.reconfigure(sampleRate: .hz96000)
+        XCTAssertEqual(h.session.reconfiguredBits, [LDACSampleRate.hz96000.avdtpBit])
+        XCTAssertEqual(streamer.sampleRate, .hz96000)
+        spin(2.5)
+        streamer.stop()
+        let packets = h.reader.finish()
+        let arrivals = h.reader.arrivals
+
+        XCTAssertGreaterThan(packets.count, before + 100, "streaming resumed")
+        let seqs = packets.map { UInt16($0[2]) << 8 | UInt16($0[3]) }
+        XCTAssertEqual(seqs, (0..<seqs.count).map { UInt16($0) }, "RTP sequence continues across the switch")
+        let stamps = packets.map { $0[4..<8].reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
+        XCTAssertEqual(stamps, stamps.sorted(), "timestamps keep increasing")
+        let gaps = zip(arrivals.dropFirst(), arrivals).map { $0.timeIntervalSince($1) }
+        XCTAssertLessThan(gaps.max() ?? 0, 2.0, "pause < 2 s")
+        XCTAssertGreaterThan(gaps.max() ?? 0, 0.3, "sending paused while the session reconfigured")
+        XCTAssertEqual(reports.last?.sampleRate, 96000)
+        XCTAssertEqual(streamer.stats.sampleRate, 96000)
+        XCTAssertEqual(states, [.streaming, .suspended, .streaming, .closed])
+        // 96 kHz packets: 256 samples per LDAC frame
+        guard let last = packets.last, let prev = packets.dropLast().last else { return XCTFail("no packets") }
+        let delta = stamps[stamps.count - 1] &- stamps[stamps.count - 2]
+        XCTAssertEqual(delta, UInt32(prev[12] & 0x0f) * 256, "last packet \(last.count) B")
+    }
+
+    func testRateChangeBeforeStreamingIsAppliedOnStreaming() throws {
+        let h = try Harness()
+        h.session.holdsInConnecting = true
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq)
+        try streamer.start(source: SineSource(rate: 44100, seconds: 3, preroll: 0.3))
+        streamer.reconfigure(sampleRate: .hz44100)            // stored: the session is still connecting
+        XCTAssertEqual(h.session.reconfiguredBits, [])
+        h.session.move(to: .streaming)
+        XCTAssertEqual(h.session.reconfiguredBits, [LDACSampleRate.hz44100.avdtpBit])
+        spin(1.5)
+        streamer.stop()
+        _ = h.reader.finish()
+        XCTAssertEqual(streamer.stats.sampleRate, 44100)
+    }
+
+    func testRateAbove96IsClampedTo96() {
+        // the capture side decides: what the stream follows, and when the device rate must be set by us
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 192_000) == (96_000, true))
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 176_400) == (96_000, true))
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 384_000) == (96_000, true))
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 96_000) == (96_000, false))
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 88_200) == (88_200, false))
+        XCTAssertNotNil(LDACSampleRate(rawValue: AudioCapture.followRate(deviceRate: 192_000).streamRate))
+    }
+
     private func assertTimestampsFollowFrames(_ packets: [[UInt8]], file: StaticString = #filePath, line: UInt = #line) {
         let stamps = packets.map { $0[4..<8].reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
         for i in packets.indices.dropFirst() {
@@ -367,8 +430,35 @@ private final class FakeSession: HBAVDTPSession {
     override var state: HBSessionState { fakeState }
     override var transportFD: Int32 { fakeState == .streaming || fakeState == .suspended ? fd : -1 }
 
+    private(set) var reconfiguredBits: [UInt8] = []
+    private var negotiatedBit: UInt8 = 0
+    private var busy = false
+    /// start stays in Connecting until the test moves the session on.
+    var holdsInConnecting = false
+    override var negotiatedSampleRateBit: UInt8 { negotiatedBit }
+    override var reconfiguring: Bool { busy }
+
     override func start(withSampleRateBit sfBit: UInt8) {
         startedBit = sfBit
+        negotiatedBit = sfBit
+        move(to: holdsInConnecting ? .connecting : .streaming)
+    }
+
+    /// As the real session: Suspended at once (SUSPEND), Streaming 0.3 s later at the new rate.
+    override func reconfigure(withSampleRateBit sfBit: UInt8) {
+        guard fakeState == .streaming, !busy, sfBit != negotiatedBit else { return }
+        reconfiguredBits.append(sfBit)
+        busy = true
+        pendingBit = sfBit
+        move(to: .suspended)
+        perform(#selector(finishReconfigure), with: nil, afterDelay: 0.3)
+    }
+
+    private var pendingBit: UInt8 = 0
+    @objc private func finishReconfigure() {
+        guard fakeState == .suspended else { return }
+        negotiatedBit = pendingBit
+        busy = false
         move(to: .streaming)
     }
 
@@ -388,6 +478,7 @@ private final class PacketReader: @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
     private var packets: [[UInt8]] = []
+    private var arrivedAt: [Date] = []
     private var firstAt: Date?
     private var stopped = false
     private let done = DispatchSemaphore(value: 0)
@@ -404,6 +495,7 @@ private final class PacketReader: @unchecked Sendable {
 
     var count: Int { lock.withLock { packets.count } }
     var firstArrival: Date? { lock.withLock { firstAt } }
+    var arrivals: [Date] { lock.withLock { arrivedAt } }
 
     private func loop() {
         var buf = [UInt8](repeating: 0, count: 4096)
@@ -413,6 +505,7 @@ private final class PacketReader: @unchecked Sendable {
                 lock.withLock {
                     if firstAt == nil { firstAt = Date() }
                     packets.append(Array(buf[0..<n]))
+                    arrivedAt.append(Date())
                 }
             }
         }
@@ -434,12 +527,24 @@ private final class PacketReader: @unchecked Sendable {
 
 /// 1 kHz stereo sine at amplitude 0.5: `preroll` seconds at once, then wall-clock pace, `seconds` in total.
 private final class SineSource: PCMSource, @unchecked Sendable {
-    private let rate: Double
-    private let total: Int
-    private let preroll: Double
+    private var rate: Double
+    private var total: Int
+    private var preroll: Double
     private let queue = DispatchQueue(label: "test.sine")
     private var timer: DispatchSourceTimer?
     private var delivered = 0
+    private var t0 = Date()
+
+    /// From now on delivers at `newRate` (a fresh `preroll` burst first), for the rest of the total duration.
+    func switchRate(to newRate: Double) {
+        queue.sync {
+            let left = Double(total - delivered) / rate
+            rate = newRate
+            total = Int(left * newRate)
+            delivered = 0
+            t0 = Date()
+        }
+    }
 
     init(rate: Double, seconds: Double, preroll: Double) {
         self.rate = rate
@@ -449,7 +554,7 @@ private final class SineSource: PCMSource, @unchecked Sendable {
 
     func start(_ sink: @escaping (UnsafeBufferPointer<Float>) -> Void) {
         nonisolated(unsafe) let sink = sink
-        let t0 = Date()
+        queue.sync { t0 = Date() }
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now(), repeating: .milliseconds(10))
         t.setEventHandler { [self] in

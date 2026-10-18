@@ -9,8 +9,8 @@ bundleID="dev.hiresbuddy.driver"
 [ -f BlackHole/BlackHole.xcodeproj/project.pbxproj ] || git submodule update --init BlackHole
 
 # xcodebuild splits GCC_PREPROCESSOR_DEFINITIONS on unescaped spaces, hence "HiRes\ Buddy".
-# All four rates stay (stage 2 streams 44.1–96 kHz): the app pins the rate it streams at and AudioCapture's
-# nominal-rate listener forces it back if anything changes it mid-stream.
+# All four rates are needed: the stream follows the device's rate (players such as VOX switch it per track) and
+# AudioCapture reports each change so the AVDTP stream is reconfigured to it (LDAC 44.1/48/88.2/96 kHz).
 xcodebuild -project BlackHole/BlackHole.xcodeproj -scheme BlackHole -configuration Release -derivedDataPath DerivedData \
     CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
     PRODUCT_BUNDLE_IDENTIFIER="$bundleID" \

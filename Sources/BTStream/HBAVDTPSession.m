@@ -78,6 +78,8 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     BOOL _stopping;
     BOOL _tookOver;                             // we dropped macOS's link: failure must give A2DP back too
     BOOL _restored;                             // restoreHook runs at most once
+    BOOL _reconfiguring;                        // reconfigureWithSampleRateBit: in progress
+    BOOL _reopening;                            // ... on its CLOSE + renegotiation fallback
 }
 
 - (instancetype)initWithDevice:(IOBluetoothDevice *)dev helper:(HBTransportHelperClient *)helper {
@@ -187,6 +189,8 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     _epoch++;
     _txToken++;
     _pending = 0;
+    _reconfiguring = NO;
+    _reopening = NO;
     _sig.delegate = nil;
     [_sig close];
     _sig = nil;
@@ -447,6 +451,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     _txToken++;                                   // the deadline no longer applies
     if (type != kMsgAccept) {
         uint8_t errCode = msg.length > 2 ? ((const uint8_t *)msg.bytes)[msg.length - 1] : 0;
+        if (_reconfiguring) { [self reconfigureRejected:sig error:errCode]; return; }
         if (_state == HBSessionConnecting || _state == HBSessionConfigured) {
             NSString *why = [NSString stringWithFormat:@"sink rejected signal %d (error 0x%02x)", sig, errCode];
             BOOL streamStep = sig == HBAVDTPSetConfiguration || sig == HBAVDTPOpen || sig == HBAVDTPStart;
@@ -492,10 +497,10 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     if (_stopping || self.isFinished) return;
     switch (sig) {
     case HBAVDTPSuspend:
-        if (_state == HBSessionStreaming) [self setState:HBSessionSuspended error:nil];
+        if (_state == HBSessionStreaming && !_reconfiguring) [self setState:HBSessionSuspended error:nil];
         break;
     case HBAVDTPStart:
-        if (_state == HBSessionSuspended) [self setState:HBSessionStreaming error:nil];
+        if (_state == HBSessionSuspended && !_reconfiguring) [self setState:HBSessionStreaming error:nil];
         break;
     case HBAVDTPClose:
     case HBAVDTPAbort:
@@ -535,6 +540,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     }
     case HBAVDTPSetConfiguration: {
         _negotiatedSampleRateBit = _sfBit;
+        if (_reopening) { [self sendOrFail:HBAVDTPOpen payload:self.acpPayload]; break; }   // stays Suspended
         NSUInteger epoch = _epoch;
         [self setState:HBSessionConfigured error:nil];
         if (_epoch != epoch) break;               // the delegate stopped us
@@ -545,10 +551,24 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
         [self requestTransport];
         break;
     case HBAVDTPStart:
+        if (_reconfiguring) SLOG(@"reconfigured: streaming at rate bit 0x%02x", _negotiatedSampleRateBit);
+        _reconfiguring = NO;
+        _reopening = NO;
         [self setState:HBSessionStreaming error:nil];
         break;
-    case HBAVDTPSuspend:
+    case HBAVDTPSuspend: {
+        NSUInteger epoch = _epoch;
         [self setState:HBSessionSuspended error:nil];
+        if (_reconfiguring && _epoch == epoch) [self sendReconfigure];
+        break;
+    }
+    case HBAVDTPReconfigure:
+        _negotiatedSampleRateBit = _sfBit;
+        [self sendOrFail:HBAVDTPStart payload:self.acpPayload];
+        break;
+    case HBAVDTPClose:                            // reconfigure fallback: the stream is gone, set it up again
+        [self closeTransport];
+        [self sendOrFail:HBAVDTPDiscover payload:nil];
         break;
     default:
         break;
@@ -566,13 +586,61 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
 #pragma mark - Suspend / resume
 
 - (void)suspend {
-    if (_state != HBSessionStreaming || _stopping || _pending) return;
+    if (_state != HBSessionStreaming || _stopping || _pending || _reconfiguring) return;
     [self sendOrFail:HBAVDTPSuspend payload:self.acpPayload];
 }
 
 - (void)resume {
-    if (_state != HBSessionSuspended || _stopping || _pending) return;
+    if (_state != HBSessionSuspended || _stopping || _pending || _reconfiguring) return;
     [self sendOrFail:HBAVDTPStart payload:self.acpPayload];
+}
+
+#pragma mark - Reconfigure
+
+- (BOOL)reconfiguring { return _reconfiguring; }
+
+- (void)reconfigureWithSampleRateBit:(uint8_t)sfBit {
+    BOOL open = _state == HBSessionStreaming || _state == HBSessionSuspended;
+    if (!open || _stopping || _pending || _reconfiguring || !_sig) {
+        SLOG(@"reconfigure to 0x%02x ignored in state %ld%@", sfBit, (long)_state, _pending ? @" (busy)" : @"");
+        return;
+    }
+    if (sfBit == _negotiatedSampleRateBit) return;
+    SLOG(@"reconfiguring: rate bit 0x%02x -> 0x%02x", _negotiatedSampleRateBit, sfBit);
+    _reconfiguring = YES;
+    _reopening = NO;
+    _sfBit = sfBit;
+    if (_state == HBSessionStreaming) [self sendOrFail:HBAVDTPSuspend payload:self.acpPayload];
+    else [self sendReconfigure];
+}
+
+- (void)sendReconfigure {
+    [self sendOrFail:HBAVDTPReconfigure
+             payload:[HBAVDTP reconfigurePayloadForSEID:_acp ldacSampleRateBit:_sfBit channelModeBit:kLDACChannelModeStereo]];
+}
+
+/// A reject while reconfiguring: SUSPEND or RECONFIGURE -> the CLOSE + renegotiation fallback; anything later fails.
+- (void)reconfigureRejected:(HBAVDTPSignal)sig error:(uint8_t)errCode {
+    NSString *why = [NSString stringWithFormat:@"sink rejected signal %d (error 0x%02x) while reconfiguring", sig, errCode];
+    if (_reopening || !(sig == HBAVDTPSuspend || sig == HBAVDTPReconfigure)) {
+        [self failWithCode:HBErrorSinkRejected message:why];
+        return;
+    }
+    SLOG(@"%@: closing the stream and setting it up again", why);
+    _reopening = YES;
+    if (_state == HBSessionStreaming) {           // SUSPEND refused: the delegate must still see the pause
+        NSUInteger epoch = _epoch;
+        [self setState:HBSessionSuspended error:nil];
+        if (_epoch != epoch) return;              // the delegate stopped us
+    }
+    [self sendOrFail:HBAVDTPClose payload:self.acpPayload];
+}
+
+/// The stream's transport is gone after CLOSE: close our fd and let the helper drop its channel.
+- (void)closeTransport {
+    [_helper terminate];
+    if (_transportFD >= 0) close(_transportFD);
+    _transportFD = -1;
 }
 
 #pragma mark - Stop

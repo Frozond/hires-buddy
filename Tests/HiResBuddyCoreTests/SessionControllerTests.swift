@@ -246,6 +246,21 @@ final class SessionControllerTests: XCTestCase {
         await spin(until: { !h.controller.isReturningHeadphones })
     }
 
+    func testSourceRateChangeReconfiguresTheStream() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        h.recorder.sessions[0].move(to: .streaming)
+        h.capture.changeRate(to: 96_000)
+        XCTAssertEqual(h.recorder.sessions[0].reconfiguredBits, [LDACSampleRate.hz96000.avdtpBit])
+        XCTAssertEqual(h.controller.streamer?.sampleRate, .hz96000)
+        XCTAssertEqual(h.controller.phase, .streaming, "no error, the stream goes on")
+        XCTAssertFalse(h.recorder.sessions[0].stopCalled)
+        h.controller.setEnabled(false)
+        h.directory.devices.append(xm4Output)
+        await spin(until: { !h.controller.isReturningHeadphones })
+    }
+
     func testHeadphonesThatLeftEndTheWaitQuicklyWithoutPaging() async {
         var timing = Harness.fastTiming
         timing.headphonesLeftTimeout = 0.3
@@ -703,7 +718,10 @@ private final class FakeDirectory: AudioDeviceDirectory {
     }
 }
 
-private final class FakeCapture: PCMSource {
+private final class FakeCapture: PCMSource, RateFollowingSource {
+    var onRateChange: ((Int) -> Void)?
+    /// As AudioCapture when the player switches the device rate.
+    func changeRate(to hz: Int) { onRateChange?(hz) }
     private var sink: ((UnsafeBufferPointer<Float>) -> Void)?
     private(set) var started = false
     private(set) var stopped = false
@@ -761,10 +779,20 @@ private final class FakeSession: HBAVDTPSession {
         !restoreSkipped && (stopCalled || (didTakeOver && fakeState == .failed))
     }
     override var transportFD: Int32 { fakeState == .streaming || fakeState == .suspended ? fds[1] : -1 }
+    private(set) var reconfiguredBits: [UInt8] = []
+    private var negotiatedBit: UInt8 = 0
+    override var negotiatedSampleRateBit: UInt8 { negotiatedBit }
 
     override func start(withSampleRateBit sfBit: UInt8) {
         startedBit = sfBit
+        negotiatedBit = sfBit
         move(to: .connecting)
+    }
+
+    /// Accepted at once (no Suspended round trip): the Streamer just switches its encoder.
+    override func reconfigure(withSampleRateBit sfBit: UInt8) {
+        reconfiguredBits.append(sfBit)
+        negotiatedBit = sfBit
     }
 
     override func stopAndRestoreSystemAudio() {

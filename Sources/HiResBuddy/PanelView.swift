@@ -121,9 +121,14 @@ struct PanelView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    /// 48 → "48", 44 100 → "44.1", 88 200 → "88.2".
+    static func khz(_ hz: Int) -> String {
+        hz % 1000 == 0 ? "\(hz / 1000)" : String(format: "%.1f", Double(hz) / 1000)
+    }
+
     private func statsBlock(_ s: StreamStats) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(s.codecName) · \(s.sampleRate / 1000) kHz · \(s.bitrateKbps) kbps").font(.callout.monospacedDigit())
+            Text("\(s.codecName) · \(Self.khz(s.sampleRate)) kHz · \(s.bitrateKbps) kbps").font(.callout.monospacedDigit())
             Group {
                 Text("Пакеты: \(s.packets)   Провалы: \(s.dropEvents)")
                 Text("Аптайм: \(Self.uptime(s.uptime))   Буфер: \(String(format: "%.2f", s.bufferSeconds)) с")

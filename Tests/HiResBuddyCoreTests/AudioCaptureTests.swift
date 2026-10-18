@@ -29,27 +29,16 @@ final class AudioCaptureTests: XCTestCase {
         XCTAssertEqual(nonZero, 0)
     }
 
-    func testRateGuardSetsTheRateBack() {
-        var rate = 44100.0
-        var writes: [Double] = []
-        let error = AudioCapture.enforceRate(expected: 48000, read: { rate },
-                                             write: { writes.append($0); rate = $0; return noErr })
-        XCTAssertNil(error)
-        XCTAssertEqual(writes, [48000])
-        XCTAssertEqual(rate, 48000)
+    func testStreamableRatesAreFollowedAsTheyAre() {
+        for hz in [44_100, 48_000, 88_200, 96_000] {
+            XCTAssertTrue(AudioCapture.followRate(deviceRate: Float64(hz)) == (hz, false), "\(hz)")
+        }
     }
 
-    func testRateGuardLeavesTheConfiguredRateAlone() {
-        var writes = 0
-        XCTAssertNil(AudioCapture.enforceRate(expected: 48000, read: { 48000 }, write: { _ in writes += 1; return noErr }))
-        XCTAssertEqual(writes, 0)
-    }
-
-    func testRateGuardReportsWhenTheRateWillNotGoBack() {
-        let refused = AudioCapture.enforceRate(expected: 48000, read: { 96000 }, write: { _ in -1 })
-        XCTAssertEqual(refused, .sampleRateChanged(expected: 48000, actual: 96000))
-        let ignored = AudioCapture.enforceRate(expected: 48000, read: { 96000 }, write: { _ in noErr })
-        XCTAssertEqual(ignored, .sampleRateChanged(expected: 48000, actual: 96000), "set, but did not stick")
+    func testOtherRatesAreSetTo48k() {
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 32_000) == (48_000, true))
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 22_050) == (48_000, true))
+        XCTAssertTrue(AudioCapture.followRate(deviceRate: 48_000.5) == (48_000, true))
     }
 
     func testThrowsWhenDeviceMissing() {

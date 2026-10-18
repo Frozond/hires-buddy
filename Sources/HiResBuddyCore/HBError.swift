@@ -17,11 +17,14 @@ public enum StreamFailure: Error, CustomStringConvertible {
     case captureFailed(any Error)
     /// The PCM source stopped delivering mid-stream (e.g. the capture sample rate changed).
     case sourceFailed(any Error)
+    /// No encoder could be made for a new source sample rate.
+    case encoderFailed(any Error)
 
     public var description: String {
         switch self {
         case .captureFailed(let why): return "capture failed to start: \(why)"
         case .sourceFailed(let why): return "capture failed: \(why)"
+        case .encoderFailed(let why): return "encoder failed: \(why)"
         }
     }
 }

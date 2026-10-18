@@ -249,6 +249,14 @@ public final class SessionController: ObservableObject {
         streamer.onStats = { [weak self] in self?.stats = $0 }
         streamer.onStateChange = { [weak self] state, err in self?.sessionChanged(state, err) }
         self.streamer = streamer
+        // The player switched the rate (e.g. per track): the stream follows (the panel's stats show the new rate).
+        (capture as? RateFollowingSource)?.onRateChange = { [weak self, weak streamer] hz in
+            MainActor.assumeIsolated {
+                guard let streamer, self?.streamer === streamer, let rate = LDACSampleRate(rawValue: hz) else { return }
+                self?.log.info("source rate → \(hz) Hz: reconfiguring the stream")
+                streamer.reconfigure(sampleRate: rate)
+            }
+        }
         log.info("enable: \(target.name, privacy: .public) \(target.id, privacy: .public), \(String(describing: self.qualityMode), privacy: .public)")
         do { try streamer.start(source: capture) } catch {
             self.streamer = nil
@@ -506,6 +514,7 @@ public final class SessionController: ObservableObject {
                 return "Частота дискретизации HiRes Buddy сменилась на \(Self.khz(actual)) кГц и не вернулась "
                     + "к \(Self.khz(expected)) кГц — поток остановлен"
             case .sourceFailed(let e): return "Захват звука прервался: \(e)"
+            case .encoderFailed(let e): return "Не удалось перенастроить кодер на новую частоту: \(e)"
             }
         }
         guard let e = err as NSError?, e.domain == HBErrorDomain else {

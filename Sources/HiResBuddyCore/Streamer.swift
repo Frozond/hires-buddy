@@ -39,6 +39,12 @@ public protocol PCMSource: AnyObject {
     func onFailure(_ handler: @escaping @MainActor (any Error) -> Void)
 }
 
+/// A source whose sample rate can change while it runs (the capture device follows the player's rate).
+public protocol RateFollowingSource: AnyObject {
+    /// Called on the main queue with the new rate in Hz (one of 44.1/48/88.2/96 kHz).
+    var onRateChange: ((Int) -> Void)? { get set }
+}
+
 public extension PCMSource {
     var startError: (any Error)? { nil }
     func onFailure(_ handler: @escaping @MainActor (any Error) -> Void) {}
@@ -104,7 +110,8 @@ public final class Streamer {
     public var onStateChange: ((HBSessionState, Error?) -> Void)?
 
     private let session: HBAVDTPSession
-    private let sampleRate: LDACSampleRate
+    /// The rate the stream should run at: the start rate, then whatever `reconfigure(sampleRate:)` last asked for.
+    public private(set) var sampleRate: LDACSampleRate
     private let makeEncoder: (LDACSampleRate, LDACQuality) throws -> any PacketEncoder
     /// Test seam: link sampler for a transport fd (default: `LinkBacklogMonitor`).
     private let makeLinkSampler: LinkSamplerFactory?
@@ -165,6 +172,42 @@ public final class Streamer {
         session.start(withSampleRateBit: sampleRate.avdtpBit)
     }
 
+    /// Follows a new source sample rate: pauses sending, drops the queue, makes a new encoder at `rate` (same quality,
+    /// Auto kept), restarts the pre-roll, and has the session renegotiate the stream (`reconfigureWithSampleRateBit:`);
+    /// sending resumes when the session is Streaming again (RTP sequence numbers continue). Before Streaming, or
+    /// while the session is busy, the rate is stored and applied at the next Streaming.
+    public func reconfigure(sampleRate rate: LDACSampleRate) {
+        guard rate != sampleRate else { return }
+        log.info("source rate \(self.sampleRate.rawValue) → \(rate.rawValue) Hz")
+        sampleRate = rate
+        applyRateIfNeeded()
+    }
+
+    /// Brings the engine and the session to `sampleRate` when the session can take it now.
+    private func applyRateIfNeeded() {
+        guard failure == nil, let engine, engine.isRunning, session.state == .streaming, !session.reconfiguring
+        else { return }
+        let target = sampleRate
+        guard engine.queue.sync(execute: { engine.sampleRate }) != target.rawValue else { return }
+        let encoder: any PacketEncoder
+        do {
+            encoder = try makeEncoder(target, engine.queue.sync { engine.currentQuality })
+        } catch {
+            fail(StreamFailure.encoderFailed(error))
+            return
+        }
+        let bit = target.avdtpBit
+        if session.negotiatedSampleRateBit != bit {
+            session.reconfigure(withSampleRateBit: bit)
+            guard session.reconfiguring || session.negotiatedSampleRateBit == bit else { return }   // busy: next time
+        }
+        // The session pauses us (Suspended) and resumes us (Streaming); pausing here already keeps old-rate packets
+        // from reaching the sink after SUSPEND, and new-rate packets from going out before it is reconfigured.
+        engine.queue.sync { engine.switchRate(encoder: encoder, sampleRate: target.rawValue) }
+        if !session.reconfiguring { engine.queue.sync { engine.setPaused(false) } }   // nothing to renegotiate
+        stats.sampleRate = target.rawValue
+    }
+
     /// Stops the source and the writer, then hands the headphones back to macOS (Closed arrives via onStateChange).
     public func stop() {
         stopPipeline()
@@ -177,7 +220,10 @@ public final class Streamer {
             guard failure == nil else { return }
             guard let engine, let source else { break }
             if engine.isRunning {
-                engine.queue.sync { engine.setPaused(false) }   // back from Suspended
+                // back from Suspended; a reconfigure's reopen fallback brings a new transport
+                let fd = session.transportFD
+                engine.queue.sync { engine.resume(fd: fd) }
+                applyRateIfNeeded()   // a rate change that came while the session was busy
             } else {
                 engine.queue.sync { engine.start(fd: session.transportFD) }
                 let ring = engine.input
@@ -187,6 +233,7 @@ public final class Streamer {
                     fail(StreamFailure.captureFailed(error))
                     return   // not streaming after all: the session stop above reports the failure
                 }
+                applyRateIfNeeded()   // the rate changed while connecting
             }
         case .suspended:
             if let engine { engine.queue.sync { engine.setPaused(true) } }
@@ -278,16 +325,20 @@ private final class StreamEngine: @unchecked Sendable {
     private var drainBuffer: [Float]
 
     private let log = Logger(subsystem: "HiResBuddy", category: "stream")
-    private let encoder: any PacketEncoder
-    private let sampleRate: Int
-    private let pacer: StreamPacer
+    private var encoder: any PacketEncoder
+    private(set) var sampleRate: Int
+    private var pacer: StreamPacer
+    /// Pacer drop events of the pacers replaced by rate switches (stats and the link sampler see the total).
+    private var earlierDropEvents = 0
+    private var dropEvents: Int { earlierDropEvents + pacer.dropEvents }
     private var packetizer = RTPPacketizer()
     private var fd: Int32 = -1
     private var pending: [Float] = []
     private var scratch: [Float]
     private var queued: [(rtp: [UInt8], frames: Int)] = []
     private var queuedFrames = 0
-    private var framesPacketized = 0
+    /// RTP timestamp clock: samples per channel packetized so far (continues across rate switches).
+    private var samplesPacketized = 0
     private var framesSent = 0
     private var pacerStarted = false
     private var framesAtPacerStart = 0
@@ -324,20 +375,56 @@ private final class StreamEngine: @unchecked Sendable {
         }
         // Transmission starts 2×lead after the first packet: lead goes out at once (the sink's cushion), and lead
         // stays queued here so that source/scheduling jitter below that is absorbed instead of reaching the sink.
-        pacer = StreamPacer(sampleRate: sampleRate, samplesPerFrame: encoder.samplesPerFrame,
-                            leadSeconds: Self.leadSeconds, prerollSeconds: Self.prerollSeconds,
-                            now: { ProcessInfo.processInfo.systemUptime })
+        pacer = Self.makePacer(sampleRate: sampleRate, samplesPerFrame: encoder.samplesPerFrame)
         scratch = [Float](repeating: 0, count: Self.blockSamples)
         drainBuffer = [Float](repeating: 0, count: Self.drainSamples)
     }
 
-    func start(fd: Int32) {
+    private static func makePacer(sampleRate: Int, samplesPerFrame: Int) -> StreamPacer {
+        StreamPacer(sampleRate: sampleRate, samplesPerFrame: samplesPerFrame, leadSeconds: leadSeconds,
+                    prerollSeconds: prerollSeconds, now: { ProcessInfo.processInfo.systemUptime })
+    }
+
+    var currentQuality: LDACQuality { encoder.quality }
+
+    /// A new source rate: paused until `resume(fd:)`; what is queued or pending (old rate) is dropped, the pacer is
+    /// rebuilt for the new rate and the pre-roll starts over on resume. Counters and the RTP sequence carry on.
+    func switchRate(encoder: any PacketEncoder, sampleRate: Int) {
+        setPaused(true)
+        self.encoder = encoder
+        self.sampleRate = sampleRate
+        earlierDropEvents += pacer.dropEvents
+        pacer = Self.makePacer(sampleRate: sampleRate, samplesPerFrame: encoder.samplesPerFrame)
+        packetizer.unsend(queued.count)   // never sent: the sink sees the sequence continue
+        queued.removeAll()
+        queuedFrames = 0
+        pending.removeAll(keepingCapacity: true)
+        pacerStarted = false
+    }
+
+    /// Back to Streaming: on a new transport fd (a reconfigure that reopened the stream) the writer and link sampler
+    /// move to it, then sending resumes.
+    func resume(fd newFD: Int32) {
+        if isRunning, newFD >= 0, newFD != fd {
+            log.info("transport moved to fd \(newFD)")
+            prepare(newFD)
+            sampleLink = makeLinkSampler(newFD)
+            failingSince = nil
+        }
+        setPaused(false)
+    }
+
+    private func prepare(_ fd: Int32) {
         self.fd = fd
         // Non-blocking: a full transport must not stall this queue (stop() and the session callbacks sync onto it).
         let flags = fcntl(fd, F_GETFL)
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
         var one: Int32 = 1   // a dead transport must report EPIPE, not kill the process with SIGPIPE
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    func start(fd: Int32) {
+        prepare(fd)
         isRunning = true
         startTime = ProcessInfo.processInfo.systemUptime
         windowStart = startTime
@@ -399,7 +486,7 @@ private final class StreamEngine: @unchecked Sendable {
         guard isRunning, !paused, pacerStarted, let sampleLink else { return }
         let queuedSeconds = Double(queuedFrames * encoder.samplesPerFrame) / Double(sampleRate)
         let s = sampleLink(LinkCounters(writeErrors: writeErrors, backpressureTicks: backpressureTicks,
-                                        queuedSeconds: queuedSeconds, dropEvents: pacer.dropEvents))
+                                        queuedSeconds: queuedSeconds, dropEvents: dropEvents))
         lastBacklog = s.backlogBytes
         guard let auto = autoQuality, let q = auto.observe(s) else { return }
         log.info("auto quality: \(String(describing: self.encoder.quality), privacy: .public) → \(String(describing: q), privacy: .public) (backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), write errors \(self.writeErrors), queued \(queuedSeconds, format: .fixed(precision: 2)) s)")
@@ -427,8 +514,8 @@ private final class StreamEngine: @unchecked Sendable {
                 continue
             }
             guard let packet else { continue }
-            let rtp = packetizer.packet(for: packet, timestamp: UInt32(truncatingIfNeeded: framesPacketized * encoder.samplesPerFrame))
-            framesPacketized += packet.frames
+            let rtp = packetizer.packet(for: packet, timestamp: UInt32(truncatingIfNeeded: samplesPacketized))
+            samplesPacketized += packet.frames * encoder.samplesPerFrame
             queued.append((rtp, packet.frames))
             queuedFrames += packet.frames
         }
@@ -521,7 +608,7 @@ private final class StreamEngine: @unchecked Sendable {
         let elapsed = max(now - windowStart, 0.001)
         let s = StreamStats(
             packets: packets,
-            dropEvents: pacer.dropEvents,
+            dropEvents: dropEvents,
             bitrateKbps: Int((Double(windowBytes) * 8 / 1000 / elapsed).rounded()),
             sampleRate: sampleRate,
             quality: encoder.quality,

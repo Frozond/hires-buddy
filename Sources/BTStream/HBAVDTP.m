@@ -76,4 +76,16 @@ static const uint8_t kLDACCodecInfo[] = { 0x2d, 0x01, 0x00, 0x00, 0xaa, 0x00 }; 
     return d;
 }
 
++ (NSData *)reconfigurePayloadForSEID:(uint8_t)acp ldacSampleRateBit:(uint8_t)sfBit channelModeBit:(uint8_t)cmBit {
+    // AVDTP 8.10: ACP SEID, then only application service capabilities (media codec here); media transport is
+    // not reconfigurable and would be rejected (INVALID_CAPABILITIES).
+    NSMutableData *d = [NSMutableData data];
+    uint8_t head[] = { (uint8_t)(acp << 2), kCatMediaCodec, 2 + sizeof kLDACCodecInfo + 2, 0x00 /* audio */, kCodecVendor };
+    [d appendBytes:head length:sizeof head];
+    [d appendBytes:kLDACCodecInfo length:sizeof kLDACCodecInfo];
+    uint8_t tail[] = { sfBit, cmBit };
+    [d appendBytes:tail length:sizeof tail];
+    return d;
+}
+
 @end

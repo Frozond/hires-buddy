@@ -8,6 +8,7 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
     HBAVDTPDiscover = 1,
     HBAVDTPGetCapabilities = 2,
     HBAVDTPSetConfiguration = 3,
+    HBAVDTPReconfigure = 5,
     HBAVDTPOpen = 6,
     HBAVDTPStart = 7,
     HBAVDTPClose = 8,
@@ -39,6 +40,8 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
 + (void)parseCapabilities:(NSData *)rsp into:(HBAVDTPEndpoint *)ep;
 /// SET_CONFIGURATION payload: media transport + LDAC codec with one sample-rate bit and one channel-mode bit.
 + (NSData *)setConfigurationPayloadForSEID:(uint8_t)acp intSEID:(uint8_t)intSeid ldacSampleRateBit:(uint8_t)sfBit channelModeBit:(uint8_t)cmBit;
+/// RECONFIGURE payload: [acp<<2] + the LDAC media codec capability (no media transport, no INT SEID).
++ (NSData *)reconfigurePayloadForSEID:(uint8_t)acp ldacSampleRateBit:(uint8_t)sfBit channelModeBit:(uint8_t)cmBit;
 @end
 
 @class HBL2CAPChannel;
@@ -134,7 +137,8 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 - (instancetype)init NS_UNAVAILABLE;
 @property(weak, nullable) id<HBAVDTPSessionDelegate> delegate;
 @property(readonly) HBSessionState state;
-/// Valid in Streaming/Suspended, -1 otherwise. Owned by the session: on Failed/Closed it stays open until the
+/// Valid in Streaming/Suspended, -1 otherwise (also -1 while a reconfigure's reopen fallback waits for its new
+/// transport; the fd differs after that fallback — re-read it on Streaming). Owned by the session: on Failed/Closed it stays open until the
 /// delegate callback returns and is closed right after — stop writing to it inside that callback.
 @property(readonly) int transportFD;
 /// 0 when unknown (the helper hands over a bare fd).
@@ -195,6 +199,15 @@ typedef NS_ENUM(NSInteger, HBSessionState) {
 /// Streaming -> Suspended (SUSPEND) and back (START).
 - (void)suspend;
 - (void)resume;
+/// Switches the running stream to another LDAC sample-rate bit; the delegate sees Suspended, then Streaming again
+/// with negotiatedSampleRateBit updated. From Streaming (or Suspended): SUSPEND, RECONFIGURE (signal 5), START —
+/// the transport stays. If the sink refuses SUSPEND or RECONFIGURE: CLOSE, then DISCOVER, GET_CAPABILITIES,
+/// SET_CONFIGURATION at the new rate, OPEN, a new transport from the helper, START — no takeover, the link stays
+/// up. A reject or timeout after that point -> Failed (HBErrorSinkRejected / HBErrorTimeout). Ignored in other
+/// states, while a transaction is pending, or when sfBit is already the negotiated one.
+- (void)reconfigureWithSampleRateBit:(uint8_t)sfBit;
+/// YES while reconfigureWithSampleRateBit: is in progress.
+@property(readonly) BOOL reconfiguring;
 /// SUSPEND + CLOSE (each waited for at most 1 s), closes the channels, terminates the helper, runs restoreHook
 /// (unless a failure already did), then Closed.
 /// No-op when Idle or Closed.

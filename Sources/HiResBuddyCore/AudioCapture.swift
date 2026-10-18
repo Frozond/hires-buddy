@@ -12,14 +12,20 @@ import os
 /// Reading the input side needs Microphone permission for the responsible process (NSMicrophoneUsageDescription);
 /// without it the HAL delivers silence, not an error.
 ///
-/// Sample rate: the device runs at all of the driver's rates (44.1–96 kHz, stage 2 needs them), so anything — Audio
-/// MIDI Setup, another app — can change it under a running stream. While capturing, a listener on the nominal rate
-/// forces it back to the configured one; if that fails, `lastError` is set and the `onFailure` handler is called.
-public final class AudioCapture: PCMSource {
+/// Sample rate: the device runs at all of the driver's rates (44.1–96 kHz), and players with automatic rate switching
+/// (VOX, Audirvana, Music with lossless) change it per track. While capturing, a listener on the nominal rate follows
+/// it: `onRateChange` gets the new rate (the stream reconfigures to it). Only a rate the stream cannot carry is
+/// changed by us: above 96 kHz the device is set to 96 000, any other rate outside 44.1/48/88.2/96 kHz to 48 000; if
+/// that fails, `lastError` is set and the `onFailure` handler is called.
+public final class AudioCapture: PCMSource, RateFollowingSource {
     public static let deviceName = "HiRes Buddy"
 
     private let device: AudioDeviceID
-    private let sampleRate: Float64
+    /// The rate the captured PCM is at (last one reported through `onRateChange`).
+    public private(set) var sampleRate: Int
+    /// Main queue: the device's rate changed to this (already one of 44.1/48/88.2/96 kHz) while capturing.
+    public var onRateChange: ((Int) -> Void)?
+    static let streamableRates: Set<Int> = [44_100, 48_000, 88_200, 96_000]
     private var rateListener: AudioObjectPropertyListenerBlock?
     private var failureHandler: (@MainActor (any Error) -> Void)?
     private var ioProcID: AudioDeviceIOProcID?
@@ -44,7 +50,7 @@ public final class AudioCapture: PCMSource {
     public init(deviceName: String = AudioCapture.deviceName, sampleRate: Int) throws {
         guard let id = OutputDeviceSwitcher(directory: CoreAudioDeviceDirectory()).deviceID(named: deviceName) else { throw HBError.deviceNotInstalled }
         device = id
-        self.sampleRate = Float64(sampleRate)
+        self.sampleRate = sampleRate
         try Self.requireStereoFloatInput(id)
         let status = Self.setNominalRate(id, Float64(sampleRate))
         if status != noErr { throw HBError.coreAudio(status) }
@@ -63,26 +69,33 @@ public final class AudioCapture: PCMSource {
         return AudioObjectGetPropertyData(id, &address, 0, nil, &size, &rate) == noErr ? rate : nil
     }
 
-    /// The rate guard's decision: nil if the rate is (or was put back to) `expected`, else the error to report.
-    static func enforceRate(expected: Float64, read: () -> Float64?, write: (Float64) -> OSStatus) -> HBError? {
-        guard let actual = read(), actual != expected else { return nil }
-        let status = write(expected)
-        if status == noErr, read() == expected { return nil }
-        return .sampleRateChanged(expected: expected, actual: actual)
+    /// What to stream for a device rate: the rate itself when the stream can carry it; else the rate the device has to
+    /// be set to (`setDevice`): 96 000 above 96 kHz, 48 000 for anything else.
+    static func followRate(deviceRate: Float64) -> (streamRate: Int, setDevice: Bool) {
+        let hz = Int(deviceRate.rounded())
+        if Float64(hz) == deviceRate, streamableRates.contains(hz) { return (hz, false) }
+        return (deviceRate > 96_000 ? 96_000 : 48_000, true)
     }
 
-    /// Main queue: the device's nominal rate changed.
+    /// Main queue: the device's nominal rate changed (or may have, at start).
     private func rateChanged() {
-        guard ioProcID != nil else { return }
-        let id = device
-        let actual = Self.nominalRate(id)
-        guard let actual, actual != sampleRate else { return }
-        log.error("sample rate changed to \(actual) Hz under the stream: setting \(self.sampleRate) Hz back")
-        guard let error = Self.enforceRate(expected: sampleRate, read: { Self.nominalRate(id) },
-                                           write: { Self.setNominalRate(id, $0) }) else { return }
-        log.error("cannot set the sample rate back: \(String(describing: error), privacy: .public)")
-        lastError = error
-        if let failureHandler { MainActor.assumeIsolated { failureHandler(error) } }
+        guard ioProcID != nil, let actual = Self.nominalRate(device) else { return }
+        let (rate, setDevice) = Self.followRate(deviceRate: actual)
+        if setDevice {
+            log.info("device rate \(actual) Hz cannot be streamed: setting \(rate) Hz")
+            let status = Self.setNominalRate(device, Float64(rate))
+            if status != noErr || Self.nominalRate(device) != Float64(rate) {
+                let error = HBError.sampleRateChanged(expected: Float64(rate), actual: actual)
+                log.error("cannot set the sample rate: \(String(describing: error), privacy: .public) (status \(status))")
+                lastError = error
+                if let failureHandler { MainActor.assumeIsolated { failureHandler(error) } }
+                return
+            }
+        }
+        guard rate != sampleRate else { return }
+        log.info("source rate \(self.sampleRate) → \(rate) Hz")
+        sampleRate = rate
+        onRateChange?(rate)
     }
 
     deinit {
@@ -96,14 +109,6 @@ public final class AudioCapture: PCMSource {
     /// `sink` is called on the HAL's real-time IO thread; the buffer is only valid during the call.
     public func start(_ sink: @escaping (UnsafeBufferPointer<Float>) -> Void) {
         guard ioProcID == nil else { return }
-        let id = device
-        // the rate may have moved since init
-        if let error = Self.enforceRate(expected: sampleRate, read: { Self.nominalRate(id) },
-                                        write: { Self.setNominalRate(id, $0) }) {
-            lastError = error
-            log.error("sample rate: \(String(describing: error), privacy: .public)")
-            return
-        }
         let box = Unmanaged.passRetained(SinkBox(sink))
         var procID: AudioDeviceIOProcID?
         var status = AudioDeviceCreateIOProcID(device, captureIOProc, box.toOpaque(), &procID)
@@ -129,6 +134,9 @@ public final class AudioCapture: PCMSource {
         } else {
             log.error("cannot watch the sample rate")
         }
+        // the rate may have moved since init: follow it once the caller is done starting
+        let ref = WeakCapture(self)   // dereferenced on the main queue only, like the listener's
+        DispatchQueue.main.async { ref.capture?.rateChanged() }
     }
 
     private func fail(_ call: String, _ status: OSStatus) {
@@ -204,6 +212,11 @@ public final class AudioCapture: PCMSource {
               flags & kAudioFormatFlagIsFloat != 0, flags & kAudioFormatFlagIsNonInterleaved == 0
         else { throw HBError.unsupportedFormat }
     }
+}
+
+private struct WeakCapture: @unchecked Sendable {
+    weak var capture: AudioCapture?
+    init(_ capture: AudioCapture) { self.capture = capture }
 }
 
 private final class SinkBox {

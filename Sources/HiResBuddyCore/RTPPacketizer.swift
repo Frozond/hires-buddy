@@ -25,4 +25,9 @@ public struct RTPPacketizer {
         sequence &+= 1
         return out
     }
+
+    /// Takes back the sequence numbers of the last `count` packets, which were never sent (dropped from the queue).
+    mutating func unsend(_ count: Int) {
+        sequence &-= UInt16(truncatingIfNeeded: count)
+    }
 }

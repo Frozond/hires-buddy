@@ -541,4 +541,118 @@ static void Answer(HBFakeSignalingChannel *ch, uint8_t type, NSString *rest) {
     XCTAssertEqual(_recorder.lastError.code, HBErrorSinkRejected);
 }
 
+#pragma mark - Reconfigure (source rate change)
+
+- (void)testReconfigurePayloadCarriesOnlyTheCodec {
+    XCTAssertEqualObjects([HBAVDTP reconfigurePayloadForSEID:3 ldacSampleRateBit:0x04 channelModeBit:0x01],
+                          HEX(@"0c 07 0a 00 ff 2d 01 00 00 aa 00 04 01"));
+}
+
+- (void)testReconfigureAcceptedKeepsTransport {
+    [self driveToStreaming];
+    [_session reconfigureWithSampleRateBit:0x04];
+    XCTAssertTrue(_session.reconfiguring);
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"80 09 0c"));
+    [_fake reply:HEX(@"82 09")];
+    XCTAssertEqual(_session.state, HBSessionSuspended);
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"90 05 0c 07 0a 00 ff 2d 01 00 00 aa 00 04 01"));
+    [_fake reply:HEX(@"92 05")];
+    XCTAssertEqual(_session.negotiatedSampleRateBit, 0x04);
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"a0 07 0c"));
+    [_fake reply:HEX(@"a2 07")];
+    XCTAssertEqual(_session.state, HBSessionStreaming);
+    XCTAssertFalse(_session.reconfiguring);
+    XCTAssertEqual(_session.transportFD, _providedFD, @"same transport");
+    XCTAssertNotEqual(fcntl(_providedFD, F_GETFD), -1);
+    XCTAssertNil(_recorder.lastError);
+    XCTAssertEqualObjects(_recorder.states, (@[ @(HBSessionConnecting), @(HBSessionConfigured), @(HBSessionStreaming),
+                                                @(HBSessionSuspended), @(HBSessionStreaming) ]));
+}
+
+- (void)testReconfigureToTheSameRateDoesNothing {
+    [self driveToStreaming];
+    NSUInteger sent = _fake.sent.count;
+    [_session reconfigureWithSampleRateBit:0x10];
+    XCTAssertEqual(_fake.sent.count, sent);
+    XCTAssertFalse(_session.reconfiguring);
+}
+
+/// A session on `ch` whose transport provider hands out a fresh socketpair end each time (peers kept in `peers`).
+- (HBAVDTPSession *)sessionOn:(HBFakeSignalingChannel *)ch provided:(NSMutableArray<NSNumber *> *)provided
+                        peers:(NSMutableArray<NSNumber *> *)peers {
+    return [[HBAVDTPSession alloc] initWithSignalingChannel:ch transportProvider:^(void (^done)(int)) {
+        int tv[2];
+        socketpair(AF_UNIX, SOCK_STREAM, 0, tv);
+        [peers addObject:@(tv[1])];
+        [provided addObject:@(tv[0])];
+        done(tv[0]);
+    }];
+}
+
+- (void)testReconfigureRejectedFallsBackToReopen {
+    NSMutableArray<NSNumber *> *peers = [NSMutableArray array], *provided = [NSMutableArray array];
+    HBFakeSignalingChannel *ch = [self newFakeChannelKeepingPeerIn:peers];
+    HBAVDTPSession *s = [self sessionOn:ch provided:provided peers:peers];
+    __block int restored = 0;
+    s.restoreHook = ^{ restored++; };
+    HBSessionRecorder *rec = [HBSessionRecorder new];
+    s.delegate = rec;
+
+    [s startWithSampleRateBit:0x10];
+    [self negotiateUpToOpenOn:ch];
+    Answer(ch, 2, @"");                                               // OPEN → transport #1 → START
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+    int firstFD = s.transportFD;
+
+    [s reconfigureWithSampleRateBit:0x04];
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPSuspend);
+    Answer(ch, 2, @"");
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPReconfigure);
+    Answer(ch, 3, @"07 29");                                          // RECONFIGURE rejected (codec, 0x29)
+    XCTAssertEqualObjects([ch.sent.lastObject subdataWithRange:NSMakeRange(1, 2)], HEX(@"08 0c"), @"CLOSE");
+    XCTAssertNotEqual(s.state, HBSessionFailed);
+    Answer(ch, 2, @"");
+    XCTAssertEqual(fcntl(firstFD, F_GETFD), -1, @"the old transport is closed after CLOSE");
+    XCTAssertEqual(s.transportFD, -1);
+    [self negotiateUpToOpenOn:ch];                                    // DISCOVER … SET_CONFIGURATION … OPEN
+    NSData *conf = ch.sent[ch.sent.count - 2];
+    XCTAssertEqual(SignalOf(conf), HBAVDTPSetConfiguration);
+    XCTAssertEqualObjects([conf subdataWithRange:NSMakeRange(2, conf.length - 2)],
+                          [HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 ldacSampleRateBit:0x04 channelModeBit:0x01]);
+    Answer(ch, 2, @"");                                               // OPEN → transport #2 → START
+    XCTAssertEqual(SignalOf(ch.sent.lastObject), HBAVDTPStart);
+    Answer(ch, 2, @"");
+    XCTAssertEqual(s.state, HBSessionStreaming);
+    XCTAssertEqual(provided.count, 2u, @"a new transport from the helper");
+    XCTAssertEqual(s.transportFD, provided.lastObject.intValue);
+    XCTAssertEqual(s.negotiatedSampleRateBit, 0x04);
+    XCTAssertFalse(s.reconfiguring);
+    XCTAssertEqual(restored, 0, @"no takeover / restore on the way");
+    XCTAssertFalse(s.tookOver);
+    XCTAssertNil(rec.lastError);
+    XCTAssertEqualObjects(rec.states, (@[ @(HBSessionConnecting), @(HBSessionConfigured), @(HBSessionStreaming),
+                                          @(HBSessionSuspended), @(HBSessionStreaming) ]));
+    s = nil;
+    for (NSNumber *fd in peers) close(fd.intValue);
+}
+
+- (void)testSuspendRejectedDuringReconfigureAlsoReopens {
+    [self driveToStreaming];
+    [_session reconfigureWithSampleRateBit:0x20];
+    [_fake reply:HEX(@"83 09 0c 31")];                                // SUSPEND refused
+    XCTAssertEqual(_session.state, HBSessionSuspended, @"the delegate still sees the pause");
+    XCTAssertEqualObjects(_fake.sent.lastObject, HEX(@"90 08 0c"));
+}
+
+- (void)testRejectAfterReopenStartedFails {
+    [self driveToStreaming];
+    [_session reconfigureWithSampleRateBit:0x04];
+    [_fake reply:HEX(@"82 09")];
+    [_fake reply:HEX(@"93 05 07 29")];
+    [_fake reply:HEX(@"a3 08 31")];                                   // CLOSE refused too
+    XCTAssertEqual(_session.state, HBSessionFailed);
+    XCTAssertEqual(_recorder.lastError.code, HBErrorSinkRejected);
+}
+
 @end

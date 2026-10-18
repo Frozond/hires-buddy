@@ -136,6 +136,13 @@ let session = HBAVDTPSession(device: device, helper: HBTransportHelperClient())
 session.logHandler = { printError("session: \($0)") }
 let streamer = Streamer(session: session, sampleRate: sampleRate, quality: .sq)
 streamer.qualityMode = qualityMode
+// system mode: follow the player's rate (VOX & co. switch it per track)
+capture?.onRateChange = { hz in
+    MainActor.assumeIsolated {
+        printError("source rate → \(hz) Hz: reconfiguring")
+        if let rate = LDACSampleRate(rawValue: hz) { streamer.reconfigure(sampleRate: rate) }
+    }
+}
 // The driver already scales its input by its own volume control (dB taper, mute included), so the captured PCM is
 // at the Mac's volume: no extra gain here, or the volume would be applied twice.
 capture?.onVolumeChange { v in printError(String(format: "volume %.2f", v)) }
