@@ -1095,8 +1095,8 @@ static BOOL IsCapabilityQuery(NSData *d) {
     [_session startWithSampleRateBit:0x10];
     Answer(_fake, 2, kXM4Discover);
     NSArray *asked = [self answerXM4SweepOn:_fake session:_session reject:[NSSet set] silent:[NSSet setWithObject:@1]];
-    XCTAssertEqualObjects(asked, (@[ @"12:1", @"12:2", @"12:3", @"12:4", @"12:5", @"12:6" ]),
-                          @"no answer: skipped at its deadline, no second query");
+    XCTAssertEqualObjects(asked, (@[ @"12:1", @"2:1", @"2:2", @"2:3", @"2:4", @"2:5", @"2:6" ]),
+                          @"no answer to either query: skipped; GET_CAPABILITIES only from then on");
     XCTAssertFalse(_session.discoveryComplete);
     XCTAssertEqual(SignalOf(_fake.sent.lastObject), HBAVDTPSetConfiguration);
     XCTAssertNotEqual(_session.state, HBSessionFailed);
@@ -1254,6 +1254,72 @@ static BOOL IsCapabilityQuery(NSData *d) {
     XCTAssertEqual(s.transportMTU, 672);
     s = nil;
     for (NSNumber *fd in peers) close(fd.intValue);
+}
+
+- (void)testSinkThatIgnoresGetAllCapabilitiesCostsOneTimeout {
+    // A sink older than AVDTP 1.3 drops 0x0c silently but answers GET_CAPABILITIES.
+    _session.transactionTimeout = 0.05;
+    NSMutableArray<NSString *> *logged = [NSMutableArray array];
+    _session.logHandler = ^(NSString *m) { [logged addObject:m]; };
+    [_session startWithSampleRateBit:0x10];
+    Answer(_fake, 2, kXM4Discover);
+    NSMutableArray<NSString *> *asked = [NSMutableArray array];
+    for (int guard = 0; guard < 30 && IsCapabilityQuery(_fake.sent.lastObject) && _session.state != HBSessionFailed; guard++) {
+        NSData *q = _fake.sent.lastObject;
+        uint8_t seid = ((const uint8_t *)q.bytes)[2] >> 2;
+        [asked addObject:[NSString stringWithFormat:@"%d:%d", SignalOf(q), seid]];
+        if (SignalOf(q) == HBAVDTPGetAllCapabilities) {
+            NSUInteger n = _fake.sent.count;
+            [self spinUntil:^BOOL { return self->_fake.sent.count > n; } timeout:2];
+        } else {
+            Answer(_fake, 2, XM4Caps(seid));
+        }
+    }
+    XCTAssertEqualObjects(asked, (@[ @"12:1", @"2:1", @"2:2", @"2:3", @"2:4", @"2:5", @"2:6" ]),
+                          @"one GET_ALL_CAPABILITIES timeout, GET_CAPABILITIES for the rest");
+    NSPredicate *timeouts = [NSPredicate predicateWithFormat:@"SELF BEGINSWITH 'no answer to signal'"];
+    XCTAssertEqual([logged filteredArrayUsingPredicate:timeouts].count, 1u, @"exactly one timeout");
+    XCTAssertTrue(_session.discoveryComplete, @"every endpoint answered GET_CAPABILITIES");
+    NSData *conf = _fake.sent.lastObject;
+    XCTAssertEqual(SignalOf(conf), HBAVDTPSetConfiguration);
+    XCTAssertEqual(((const uint8_t *)conf.bytes)[2] >> 2, 3, @"SET_CONFIGURATION on seid 3");
+    Answer(_fake, 2, @"");
+    Answer(_fake, 2, @"");
+    Answer(_fake, 2, @"");
+    XCTAssertEqual(_session.state, HBSessionStreaming);
+}
+
+- (void)testBadStateRejectKeepsDelayReportingForTheNegotiationRetry {
+    // BAD_STATE (bluetoothd's race) is not about Delay Reporting: the negotiation restarts with `08 00` kept.
+    NSMutableArray<NSNumber *> *peers = [NSMutableArray array];
+    HBFakeSignalingChannel *first = [self newFakeChannelKeepingPeerIn:peers];
+    HBFakeSignalingChannel *second = [self newFakeChannelKeepingPeerIn:peers];
+    HBAVDTPSession *s = [self sessionOpeningChannels:@[ first, second ] opens:NULL];
+    HBCodecConfig *ldac = [HBCodecConfig ldacWithSampleRateBit:0x10 channelModeBit:0x01];
+    NSData *withDR = [HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 codec:ldac delayReporting:YES];
+    [s startWithSampleRateBit:0x10];
+    Answer(first, 2, @"0c 08");
+    Answer(first, 2, @"01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 08 00");
+    XCTAssertEqualObjects([first.sent.lastObject subdataWithRange:NSMakeRange(2, first.sent.lastObject.length - 2)], withDR);
+    Answer(first, 3, @"00 31");                                       // BAD_STATE
+    XCTAssertEqual(SignalOf(first.sent.lastObject), HBAVDTPAbort, @"the usual negotiation retry, no resend without 08 00");
+    [self spinUntil:^BOOL { return second.sent.count > 0; } timeout:2];
+    Answer(second, 2, @"0c 08");
+    Answer(second, 2, @"01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 08 00");
+    XCTAssertEqualObjects([second.sent.lastObject subdataWithRange:NSMakeRange(2, second.sent.lastObject.length - 2)],
+                          withDR, @"Delay Reporting kept on the retry");
+    s = nil;
+    for (NSNumber *fd in peers) close(fd.intValue);
+}
+
+- (void)testUnsupportedConfigurationWithoutCategoryStillDropsDelayReporting {
+    [_session startWithSampleRateBit:0x10];
+    [_fake reply:HEX(@"12 01 0c 08")];
+    [_fake reply:HEX(@"22 0c 01 00 07 0a 00 ff 2d 01 00 00 aa 00 3c 07 08 00")];
+    [_fake reply:HEX(@"33 03 07 29")];                                // 0x29 UNSUPPORTED_CONFIGURATION
+    NSData *again = _fake.sent.lastObject;
+    XCTAssertEqual(SignalOf(again), HBAVDTPSetConfiguration);
+    XCTAssertNotEqualObjects([again subdataWithRange:NSMakeRange(again.length - 2, 2)], HEX(@"08 00"));
 }
 
 @end

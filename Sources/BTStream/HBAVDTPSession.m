@@ -75,7 +75,7 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     BOOL _discoveryComplete;                    // every free sink of the last DISCOVER answered GET_CAPABILITIES
     BOOL _sweepIncomplete;                      // an endpoint of this sweep rejected or ignored both capability queries
     BOOL _sweepTimedOut;                        // ... at least one by not answering in time
-    BOOL _capsFallback;                         // the endpoint being asked refused GET_ALL_CAPABILITIES: GET_CAPABILITIES
+    BOOL _sinkIgnoresGetAll;                    // GET_ALL_CAPABILITIES went unanswered once: GET_CAPABILITIES only
     BOOL _startDelayDone;                       // startDelayAfterTakeover was spent (first transport only)
     HBAVDTPSignal _pending;                     // command we wait a response for; 0 = none
     uint8_t _pendingLabel;
@@ -470,8 +470,9 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
     }
     _acp = _sinks.firstObject.seid;
     [_sinks removeObjectAtIndex:0];
-    _capsFallback = NO;
-    [self sendOrFail:HBAVDTPGetAllCapabilities payload:self.acpPayload];
+    // A sink that let GET_ALL_CAPABILITIES time out once (older than AVDTP 1.3, dropping unknown signals) is
+    // asked GET_CAPABILITIES from then on: one timeout per session, not one per endpoint.
+    [self sendOrFail:_sinkIgnoresGetAll ? HBAVDTPGetCapabilities : HBAVDTPGetAllCapabilities payload:self.acpPayload];
 }
 
 - (void)sendSetConfiguration {
@@ -480,12 +481,18 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
                                              delayReporting:_requestedDelayReporting]];
 }
 
-/// The endpoint being asked refused (or did not answer) a capability query: GET_ALL_CAPABILITIES refused -> ask
-/// GET_CAPABILITIES; otherwise the endpoint stays unknown and the sweep goes on.
+/// The endpoint being asked refused (or did not answer) a capability query: GET_ALL_CAPABILITIES refused or
+/// unanswered -> ask GET_CAPABILITIES (unanswered: the session asks only GET_CAPABILITIES from then on); a
+/// GET_CAPABILITIES refused or unanswered -> the endpoint stays unknown and the sweep goes on.
 - (void)capabilityQueryFailed:(HBAVDTPSignal)sig reason:(NSString *)reason timedOut:(BOOL)timedOut {
-    if (sig == HBAVDTPGetAllCapabilities && !timedOut) {
-        SLOG(@"endpoint seid=%d: GET_ALL_CAPABILITIES %@, asking GET_CAPABILITIES", _acp, reason);
-        _capsFallback = YES;
+    if (sig == HBAVDTPGetAllCapabilities) {
+        if (timedOut) {
+            _sinkIgnoresGetAll = YES;
+            SLOG(@"endpoint seid=%d: GET_ALL_CAPABILITIES %@: the sink does not answer it, GET_CAPABILITIES from now on",
+                 _acp, reason);
+        } else {
+            SLOG(@"endpoint seid=%d: GET_ALL_CAPABILITIES %@, asking GET_CAPABILITIES", _acp, reason);
+        }
         [self sendOrFail:HBAVDTPGetCapabilities payload:self.acpPayload];
         return;
     }
@@ -549,9 +556,13 @@ static void HBReconnectWhenDown(IOBluetoothDevice *dev, int checksLeft) {
                                timedOut:NO];
             return;
         }
-        if (sig == HBAVDTPSetConfiguration && _requestedDelayReporting) {
-            // A sink that lists Delay Reporting may still refuse it in SET_CONFIGURATION: once more without it,
-            // before anything else (the negotiation retry, or the reopen failing).
+        // SET_CONFIGURATION reject payload: [service category, error code].
+        uint8_t rejectedCategory = msg.length >= 4 ? ((const uint8_t *)msg.bytes)[2] : 0;
+        if (sig == HBAVDTPSetConfiguration && _requestedDelayReporting &&
+            (errCode == 0x29 || rejectedCategory == 0x08)) {
+            // A sink that lists Delay Reporting may still refuse it in SET_CONFIGURATION (UNSUPPORTED_CONFIGURATION,
+            // or the reject names category 8): once more without it, before anything else. Any other reject (e.g.
+            // BAD_STATE from bluetoothd's race) takes the usual path and keeps Delay Reporting.
             SLOG(@"sink rejected SET_CONFIGURATION with Delay Reporting (error 0x%02x): retrying without it", errCode);
             _requestedDelayReporting = NO;
             [self sendSetConfiguration];
