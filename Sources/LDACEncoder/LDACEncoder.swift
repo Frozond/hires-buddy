@@ -28,6 +28,8 @@ public struct EncodedPacket: Sendable, Equatable {
     /// Whether the RTP payload starts with a 1-byte media payload header carrying `frames` (LDAC); aptX HD has none.
     public let hasMediaHeader: Bool
 
+    /// `hasMediaHeader` defaults to true, the LDAC framing (what `LDACPacket(frames:bytes:)` callers expect);
+    /// aptX HD and any other codec without a media payload header must pass `false`.
     public init(frames: Int, bytes: [UInt8], hasMediaHeader: Bool = true) {
         self.frames = frames
         self.bytes = bytes

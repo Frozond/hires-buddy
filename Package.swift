@@ -30,7 +30,7 @@ let package = Package(
             ]
         ),
         .target(name: "AptXEncoder", dependencies: ["CAptX", "LDACEncoder"]),
-        .testTarget(name: "AptXEncoderTests", dependencies: ["AptXEncoder"]),
+        .testTarget(name: "AptXEncoderTests", dependencies: ["AptXEncoder", "CAptX"]),
         .target(
             name: "BTStream",
             linkerSettings: [.linkedFramework("IOBluetooth"), .linkedFramework("CoreBluetooth")]

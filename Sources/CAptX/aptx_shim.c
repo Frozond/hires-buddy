@@ -14,7 +14,6 @@ struct aptx_ctx {
     AVCodecInternal internal;
     AVCodecContext avctx;
     AptXEncContext priv;
-    int sample_rate;
     int32_t planar[NB_CHANNELS][kChunkFrames];
 };
 
@@ -22,7 +21,6 @@ aptx_ctx *aptx_hd_encoder_create(int sample_rate) {
     if (sample_rate != 44100 && sample_rate != 48000) return NULL;
     aptx_ctx *ctx = calloc(1, sizeof *ctx);
     if (!ctx) return NULL;
-    ctx->sample_rate = sample_rate;
     ctx->codec.id = AV_CODEC_ID_APTX_HD;
     ctx->avctx.codec = &ctx->codec;
     ctx->avctx.priv_data = &ctx->priv;

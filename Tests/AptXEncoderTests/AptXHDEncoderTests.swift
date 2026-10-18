@@ -1,3 +1,4 @@
+import CAptX
 import Foundation
 import LDACEncoder
 import XCTest
@@ -89,9 +90,40 @@ final class AptXHDEncoderTests: XCTestCase {
         XCTAssertThrowsError(try tooBig.withUnsafeBufferPointer { try enc.encode($0) })
     }
 
+    /// Encodes `value` on every sample for 4 blocks of 128 frames on a fresh encoder; returns all codeword bytes.
+    private func constant(_ value: Float) throws -> [UInt8] {
+        try encodeAll(AptXHDEncoder(sampleRate: .hz48000), [Float](repeating: value, count: 4 * 256))
+    }
+
     func testFullScaleInputIsClippedNotWrapped() throws {
-        let enc = try AptXHDEncoder(sampleRate: .hz48000)
-        let loud = [Float](repeating: 1.5, count: 256)
-        XCTAssertNoThrow(try loud.withUnsafeBufferPointer { try enc.encode($0) })
+        let fullScale = try constant(1.0)
+        XCTAssertEqual(try constant(1.5), fullScale, "over full scale clips to full scale")
+        XCTAssertEqual(try constant(-1.5), try constant(-1.0))
+        XCTAssertNotEqual(fullScale, try constant(-1.0), "a wrapped +1.5 would look negative")
+    }
+
+    func testNaNAndInfinityEncodeAsSilenceWithoutTrapping() throws {
+        let silence = try constant(0)
+        XCTAssertEqual(try constant(.nan), silence)
+        XCTAssertEqual(try constant(.infinity), silence)
+        XCTAssertEqual(try constant(-.infinity), silence)
+        XCTAssertEqual(try constant(.signalingNaN), silence)
+    }
+
+    /// The C API directly, over more than one 1024-frame chunk inside the shim: same bytes as the FFmpeg CLI.
+    func testCAPIEncodesAcrossShimChunks() throws {
+        let pcm = sine(frames: 2048)
+        let s32 = pcm.map { Int32(clamping: Int64(($0 * 2_147_483_648).rounded(.toNearestOrEven))) }
+        let ctx = try XCTUnwrap(aptx_hd_encoder_create(48000))
+        defer { aptx_hd_encoder_destroy(ctx) }
+        XCTAssertNil(aptx_hd_encoder_create(96000))
+        var out = [UInt8](repeating: 0, count: 3072)
+        XCTAssertEqual(aptx_hd_encode_block(ctx, s32, 2048, &out, Int32(out.count)), 3072)
+        XCTAssertEqual(Array(out[0..<24]), hex("73beff73befff80000f80000f78000f78000f78000f47e00"))
+        XCTAssertEqual(Array(out[600..<624]), hex("f77424f7824a06f3f80093fb0775ce07ffad007bac0eee00"))
+        let encoder = try AptXHDEncoder(sampleRate: .hz48000)
+        XCTAssertEqual(out, try encodeAll(encoder, pcm), "C API in one call == Swift wrapper in 128-frame blocks")
+        XCTAssertEqual(aptx_hd_encode_block(ctx, s32, 6, &out, Int32(out.count)), -1, "not a multiple of 4")
+        XCTAssertEqual(aptx_hd_encode_block(ctx, s32, 2048, &out, 3071), -1, "output too small")
     }
 }

@@ -61,9 +61,11 @@ public final class AptXHDEncoder {
         }
         let frames = pcm.count / 2
         // Same conversion as FFmpeg's flt -> s32 (swresample): llrintf(x * 2^31), clipped; the encoder keeps the
-        // top 24 bits.
+        // top 24 bits. NaN and ±inf become silence (Int32(_:) would trap on them; this runs on the realtime path).
         for i in 0..<pcm.count {
-            let x = (pcm[i] * 2_147_483_648).rounded(.toNearestOrEven)
+            let v = pcm[i]
+            guard v.isFinite else { scratch[i] = 0; continue }
+            let x = (v * 2_147_483_648).rounded(.toNearestOrEven)
             scratch[i] = x >= 2_147_483_648 ? .max : x <= -2_147_483_648 ? .min : Int32(x)
         }
         let wrote = scratch.withUnsafeBufferPointer { inp in
