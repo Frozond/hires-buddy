@@ -85,5 +85,19 @@ class HciReportTests(unittest.TestCase):
             hci.analyse(hci.parse_log(os.path.join(FIX, "two-streams.log")), None, 3)
 
 
+    def testTakeoverAfterEnableStaysInSameStream(self):
+        # real order: SessionController logs `enable:` before HBAVDTPSession logs `taking over`
+        # (here even with equal timestamps); each takeover belongs to its own enable's stream
+        events = hci.parse_log(os.path.join(FIX, "takeover-after-enable.log"))
+        r = hci.analyse(events, None, 1)
+        self.assertEqual(len(r["streams"]), 2)
+        starts = [r["events"][a].kind for a, _ in hci.split_streams(r["events"])]
+        self.assertEqual(starts, ["app-enable", "app-enable"])
+        self.assertEqual([len(x["retries"]) for x in r["streams"]], [1, 0])
+        self.assertAlmostEqual(r["first_retry_s"], 12.0, places=2)  # from the endpoint at 18:00:02
+        # a takeover with no open segment still opens one
+        tk = [e for e in events if e.kind == "app-takeover"][:1]
+        self.assertEqual(hci.split_streams(tk), [(0, 1)])
+
 if __name__ == "__main__":
     unittest.main()

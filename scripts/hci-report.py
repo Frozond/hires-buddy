@@ -116,14 +116,20 @@ ENDS = ("app-disable", "app-sysaudio")
 
 
 def split_streams(events):
-    """Index ranges (start, stop) of stream segments: from an enable (or a takeover outside a
-    stream) up to and including the next disable / reconnect-for-system-audio, or up to the next enable."""
+    """Index ranges (start, stop) of stream segments. The app logs `enable:` before its AVDTP session
+    logs `taking over`, so a segment opens at an `enable:`; a `taking over` opens one only when no segment
+    is open (a log that starts mid-enable, or a takeover after the previous stream ended) and never splits
+    a segment from its own `enable:`. A segment runs up to and including the next disable /
+    reconnect-for-system-audio, or up to the next `enable:`."""
     segs, cur = [], None
     for i, e in enumerate(events):
-        if e.kind == "app-enable" or (e.kind == "app-takeover" and cur is None):
+        if e.kind == "app-enable":
             if cur is not None:
                 segs.append((cur, i))
             cur = i
+        elif e.kind == "app-takeover":
+            if cur is None:
+                cur = i
         elif e.kind in ENDS and cur is not None:
             segs.append((cur, i + 1))
             cur = None

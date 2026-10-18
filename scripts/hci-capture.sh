@@ -24,26 +24,57 @@ fi
 if [ "$dur" -gt 0 ]; then when="$dur s"; else when="until Ctrl-C"; fi
 echo "Writing $log ($when)"
 # log(1) block-buffers into a file, so the tail of the capture only appears once it is stopped
-# gracefully: after a 1 s pause we send it SIGINT (SIGTERM after 3 s more if it is still alive).
+# gracefully: after a 1 s pause we send it SIGINT (SIGTERM after 3 s more, SIGKILL as a last resort).
 # A background job of a non-interactive shell starts with SIGINT ignored, and bash cannot un-ignore a
 # signal that was ignored on entry, so perl resets the dispositions before exec. It also starts `log` in its
 # own session (setsid): a keyboard Ctrl-C then reaches only this script, whose trap does the graceful stop
-# instead of killing `log` on the spot with its buffer unflushed.
+# instead of killing `log` on the spot with its buffer unflushed. The flip side: nothing else stops `log`
+# (closing the terminal sends SIGHUP to this script only), so every exit path goes through the EXIT trap,
+# and the pid is kept in <dir>/.capture.pid so that a run after a SIGKILL can stop the orphan.
+pidfile="$out/.capture.pid"
+pid=""; sleeper=""; finished=""
+
+is_capture() {  # $1 = pid: alive and still our `log stream`, not a reused pid
+  ps -p "$1" -o command= 2>/dev/null | grep -q 'log stream --style compact'
+}
+alive() { kill -0 "$1" 2>/dev/null; }
+stop_log() {  # $1 = pid; graceful INT, then TERM, then KILL
+  local p=$1 n
+  kill -INT "$p" 2>/dev/null || true
+  for n in 1 2 3 4 5 6; do alive "$p" || return 0; sleep 0.5; done
+  kill -TERM "$p" 2>/dev/null || true
+  for n in 1 2; do alive "$p" || return 0; sleep 0.5; done
+  kill -KILL "$p" 2>/dev/null || true
+}
+
+if [ -f "$pidfile" ]; then
+  old=$(sed -n 1p "$pidfile" 2>/dev/null || true)
+  case "$old" in
+    ''|*[!0-9]*) ;;
+    *) if is_capture "$old"; then echo "Stopping a stale capture (pid $old) left by an earlier run"; stop_log "$old"; fi ;;
+  esac
+  rm -f "$pidfile"
+fi
+
+finish() {
+  [ -n "$finished" ] && return 0
+  finished=1
+  trap - INT TERM HUP
+  if [ -n "$sleeper" ]; then kill "$sleeper" 2>/dev/null || true; fi
+  if [ -n "$pid" ]; then
+    if alive "$pid"; then sleep 1; stop_log "$pid"; fi
+    wait "$pid" 2>/dev/null || true
+  fi
+  rm -f "$pidfile"
+}
+trap 'finish' EXIT
+trap 'exit 0' INT TERM HUP
+
 pred='(subsystem == "com.apple.bluetooth") OR (subsystem == "HiResBuddy")'
 /usr/bin/perl -e 'use POSIX (); POSIX::setsid(); $SIG{INT} = $SIG{TERM} = "DEFAULT"; exec @ARGV' \
   /usr/bin/log stream --style compact --info --predicate "$pred" > "$log" &
 pid=$!
-sleeper=""
-finish() {
-  trap - INT TERM
-  [ -n "$sleeper" ] && kill "$sleeper" 2>/dev/null || true
-  sleep 1
-  kill -INT "$pid" 2>/dev/null || true
-  for _ in 1 2 3 4 5 6; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-  kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
-}
-trap 'finish; exit 0' INT TERM
+echo "$pid" > "$pidfile"
 if [ "$dur" -gt 0 ]; then
   sleep "$dur" & sleeper=$!
   wait "$sleeper" || true

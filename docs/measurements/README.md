@@ -11,7 +11,9 @@ scripts/hci-capture.sh -d 120 -o ~/Desktop/bt     # 120 s; omit -d to run until 
 
 It writes `bt-<timestamp>.log`: the unified log of `bluetoothd` (`com.apple.bluetooth`) and of the app
 (`HiResBuddy`), including INFO level (the Auto-quality decisions are INFO). `log` buffers file output, so the last lines appear when the capture is stopped; the script waits 1 s and
-interrupts `log` gracefully (Ctrl-C is fine). Start it, then start the
+interrupts `log` gracefully (Ctrl-C is fine; closing the terminal or `kill` does the same stop). While it
+runs, the pid of `log` is in `<dir>/.capture.pid`; if the script itself was killed with SIGKILL, the next
+capture into the same directory stops the leftover `log` first. Start it, then start the
 stream and reproduce the problem (a glitch 10-20 s in, 990 kbps with interference, etc.).
 
 Optional HCI trace: if `/Applications/PacketLogger.app` exists (Additional Tools for Xcode) the script
@@ -42,8 +44,8 @@ first `disable` or `reconnect for system audio` after the start, else the end of
 down` is an event (`app-restore`), not an end. With no app line at all the whole log is counted and the
 report says so.
 
-A log with several streams (each `enable:` / `taking over` up to the next `disable`, `reconnect for system
-audio` or `enable:`) gets a "Streams" block with one line per stream; the summary is for the last stream,
+A log with several streams (each `enable:` up to the next `disable`, `reconnect for system audio` or
+`enable:`; the app logs `enable:` before `taking over`, so a takeover opens a stream only when none is open) gets a "Streams" block with one line per stream; the summary is for the last stream,
 or for the one chosen with `--stream N` (1-based).
 
 ## Metrics
