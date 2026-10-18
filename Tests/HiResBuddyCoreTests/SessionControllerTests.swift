@@ -497,23 +497,83 @@ final class SessionControllerTests: XCTestCase {
         await spin(until: { h.controller.phase == .off })
     }
 
-    func testCodecCapsAreReplacedOnlyByACompleteDiscovery() async {
+    func testCodecCapsAreReplacedByTheStartsCompleteDiscovery() async {
         let h = Harness()
         h.cacheCaps(CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
         h.controller.refreshHeadphones()
         h.controller.setEnabled(true)
         let session = h.recorder.sessions[0]
         session.rates = 0x3C                                // the headphones no longer offer aptX HD
-        session.complete = false                            // … but not every endpoint answered: nothing learned
-        session.move(to: .streaming)
-        XCTAssertEqual(h.controller.availableCodecs, [.ldac, .aptxHD])
-        session.complete = true
-        session.move(to: .streaming)                        // e.g. back from a reconfigure: a complete discovery
-        XCTAssertEqual(h.controller.availableCodecs, [.ldac], "replaced, not merged")
+        session.move(to: .streaming)                        // the start's sweep asked every endpoint
+        XCTAssertEqual(h.controller.availableCodecs, [.ldac], "replaced")
+        XCTAssertEqual(h.cachedCaps(), CodecCapabilities(ldacRates: 0x3C))
         h.link.connected = [false, true]
         h.controller.setEnabled(false)
         h.directory.devices.append(xm4Output)
         await spin(until: { h.controller.phase == .off })
+    }
+
+    func testCodecCapsFromAReopenOrAnIncompleteSweepAreMergedNotReplaced() async {
+        let h = Harness()
+        h.cacheCaps(CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        let session = h.recorder.sessions[0]
+        session.rates = 0x0C                                // only 88.2/96 kHz seen …
+        session.complete = false                            // … and not every endpoint answered
+        session.move(to: .streaming)
+        XCTAssertEqual(h.controller.availableCodecs, [.ldac, .aptxHD], "an incomplete sweep forgets nothing")
+        XCTAssertEqual(h.cachedCaps(), CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        session.rates = 0x3C
+        session.complete = true
+        session.move(to: .streaming)                        // back from a reopen: its sweep missed the busy aptX HD endpoint
+        XCTAssertEqual(h.controller.availableCodecs, [.ldac, .aptxHD], "merged, not replaced")
+        XCTAssertEqual(h.cachedCaps(), CodecCapabilities(ldacRates: 0x3C, aptxHDRates: 0x30, aptxHDChannels: 0x02))
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.controller.phase == .off })
+    }
+
+    func testIncompleteSweepStillTeachesWhatItFound() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        let session = h.recorder.sessions[0]
+        session.rates = 0x3C
+        session.complete = false
+        session.move(to: .streaming)
+        XCTAssertEqual(h.cachedCaps(), CodecCapabilities(ldacRates: 0x3C), "added to the (empty) cache")
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.controller.phase == .off })
+    }
+
+    func testStageOneManualQualityIsKeptOnUpgrade() {
+        let h = Harness()
+        h.defaults.removeObject(forKey: "qualityMode")
+        h.defaults.set(LDACQuality.mq.rawValue, forKey: "defaultQuality")   // all stage 1 saved
+        let c = h.makeController()
+        XCTAssertEqual(c.qualityMode, .manual(.mq), "the stage-1 choice stays, not silently Auto")
+        XCTAssertEqual(c.quality, .mq)
+        XCTAssertEqual(h.makeController().qualityMode, .manual(.mq), "and is saved as the mode")
+        h.defaults.removeObject(forKey: "qualityMode")
+        h.defaults.removeObject(forKey: "defaultQuality")
+        XCTAssertEqual(h.makeController().qualityMode, .auto, "a fresh install: Auto")
+    }
+
+    func testStartDelayKnobComesFromTheInjectedDefaults() {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.defaults.set(12.0, forKey: "startDelayAfterTakeover")
+        h.controller.setEnabled(true)
+        XCTAssertEqual(h.recorder.sessions.last?.startDelayAfterTakeover, 12)
+        XCTAssertEqual(SessionController.startDelay(.infinity), 0)
+        XCTAssertEqual(SessionController.startDelay(.nan), 0)
+        XCTAssertEqual(SessionController.startDelay(-3), 0)
+        XCTAssertEqual(SessionController.startDelay(600), 60)
+        XCTAssertEqual(SessionController.startDelay(7.5), 7.5)
     }
 
     func testCodecSwitchRestartsSessionCleanly() async {
@@ -940,6 +1000,25 @@ final class SessionControllerTests: XCTestCase {
         await spin(until: { h.controller.phase == .off })
     }
 
+    func testOutputMovingToANonOutputDeviceClearsTheNotice() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        h.recorder.sessions[0].move(to: .streaming)
+        h.clock.now += 5
+        h.directory.systemSetsDefault(speakers.id)
+        XCTAssertEqual(h.controller.outputDiverted, speakers.name)
+        h.directory.systemSetsDefault(99)                  // not an output device (or gone): nothing to point at
+        XCTAssertNil(h.controller.outputDiverted)
+        h.directory.systemSetsDefault(speakers.id)
+        XCTAssertEqual(h.controller.outputDiverted, speakers.name)
+        h.directory.systemSetsDefault(AudioDeviceID(kAudioObjectUnknown))
+        XCTAssertNil(h.controller.outputDiverted)
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        await spin(until: { h.controller.phase == .off })
+    }
+
     /// Yields the main actor (the controller's timers run on the main queue) until `done` or the timeout.
     private func spin(until done: () -> Bool, timeout: TimeInterval = 3) async {
         let end = Date(timeIntervalSinceNow: timeout)
@@ -1010,6 +1089,11 @@ extension Harness {
     /// As a session would have left it: the codecs the headphones offered, cached per address.
     func cacheCaps(_ caps: CodecCapabilities, for address: String = xm4.id) {
         defaults.set(try! JSONEncoder().encode(caps), forKey: "codecCaps.\(address)")
+    }
+
+    /// What is cached for the address now.
+    func cachedCaps(for address: String = xm4.id) -> CodecCapabilities? {
+        defaults.data(forKey: "codecCaps.\(address)").flatMap { try? JSONDecoder().decode(CodecCapabilities.self, from: $0) }
     }
 }
 

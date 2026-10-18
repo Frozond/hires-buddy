@@ -107,12 +107,19 @@ struct PanelView: View {
         .disabled(isBusy || controller.phase == .connecting)
     }
 
-    /// «990 | 660 | 330 | Авто»: the chosen segment is filled; under Авто the bitrate being streamed is outlined.
+    /// The stream's rate (48 kHz before one runs): LDAC's bitrates depend on it (990/660/330 at 48/96 kHz,
+    /// 909/606/303 at 44.1/88.2 kHz).
+    private var streamRate: LDACSampleRate {
+        controller.stats.flatMap { LDACSampleRate(rawValue: $0.sampleRate) } ?? .hz48000
+    }
+
+    /// «990 | 660 | 330 | Авто» (at the stream's rate): the chosen segment is filled; under Авто the bitrate being
+    /// streamed is outlined.
     private var qualityPicker: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 2) {
                 ForEach(LDACQuality.manualCases, id: \.self) { q in
-                    qualitySegment("\(LDACEncoder.nominalBitrate(quality: q, sampleRate: .hz48000))",
+                    qualitySegment("\(LDACEncoder.nominalBitrate(quality: q, sampleRate: streamRate))",
                                    selected: controller.qualityMode == .manual(q),
                                    live: controller.qualityMode == .auto && controller.stats?.quality == q) {
                         controller.qualityMode = .manual(q)
@@ -132,7 +139,7 @@ struct PanelView: View {
     private var qualityCaption: String {
         guard controller.qualityMode == .auto else { return "Битрейт, kbps · меняется на лету" }
         guard let q = controller.stats?.quality else { return "Авто: битрейт по состоянию радиоканала" }
-        return "Авто: сейчас \(LDACEncoder.nominalBitrate(quality: q, sampleRate: .hz48000)) kbps"
+        return "Авто: сейчас \(LDACEncoder.nominalBitrate(quality: q, sampleRate: streamRate)) kbps"
     }
 
     private func qualitySegment(_ title: String, selected: Bool, live: Bool,
@@ -162,7 +169,8 @@ struct PanelView: View {
             let kbps = s.codec == .aptxHD ? s.nominalBitrateKbps : s.bitrateKbps
             Text("\(s.codecName) · \(Self.khz(s.sampleRate)) kHz · \(kbps) kbps").font(.callout.monospacedDigit())
             Group {
-                Text("Пакеты: \(s.packets)   Провалы: \(s.dropEvents)   Выброшено: \(String(format: "%.1f", s.discardedSeconds)) с")
+                // lost audio only: what was drained while the headphones had paused the stream is not counted
+                Text("Пакеты: \(s.packets)   Провалы: \(s.dropEvents)   Выброшено: \(String(format: "%.1f", s.lostSeconds)) с")
                 Text("Аптайм: \(Self.uptime(s.uptime))   Буфер: \(String(format: "%.2f", s.bufferSeconds)) с")
                 if s.sinkDelayReporting {
                     Text("Задержка наушников: " + (s.sinkDelayMs > 0 ? "\(s.sinkDelayMs) мс" : "—"))

@@ -23,7 +23,7 @@ let usage = """
     usage: hiresbuddy-cli probe
            hiresbuddy-cli play <wav> [--addr xx-xx-xx-xx-xx-xx] [--codec ldac|aptxhd] [--quality hq|sq|mq|auto] [--start-delay seconds]
            hiresbuddy-cli system [--addr xx-xx-xx-xx-xx-xx] [--codec ldac|aptxhd] [--quality hq|sq|mq|auto] [--start-delay seconds]
-    (--addr defaults to $LDAC_ADDR; --codec to ldac; --quality applies to LDAC only; --start-delay waits that long after the takeover before START, default 0)
+    (--addr defaults to $LDAC_ADDR; --codec to ldac; --quality applies to LDAC only; --start-delay waits that long (0–60 s) after the takeover before the first START, default 0)
     """
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -67,8 +67,9 @@ while !args.isEmpty {
         default: die(usage)
         }
     case "--start-delay":
-        guard !args.isEmpty, let v = TimeInterval(args.removeFirst()), v >= 0 else { die(usage) }
-        startDelay = v
+        // finite and >= 0 ("inf"/"nan" parse as Double); more than 60 s is cut to 60
+        guard !args.isEmpty, let v = TimeInterval(args.removeFirst()), v.isFinite, v >= 0 else { die(usage) }
+        startDelay = SessionController.startDelay(v)
     case "--addr":
         guard !args.isEmpty else { die(usage) }
         addr = args.removeFirst()

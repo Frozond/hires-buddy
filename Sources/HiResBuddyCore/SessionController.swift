@@ -20,7 +20,8 @@ import os
 /// Quitting never waits for headphones that left, and a second quit cuts any wait short.
 ///
 /// Codec: per headphones, the user's choice (`codec.<addr>`) if they still offer it, else LDAC when the cached
-/// capabilities (`codecCaps.<addr>`, learned from sessions) have it, else aptX HD, else LDAC as a first try. A first
+/// capabilities (`codecCaps.<addr>`, learned from sessions: replaced by the complete discovery of a stream's start,
+/// only added to by any other — a reopen, a codec switch, an incomplete sweep) have it, else aptX HD, else LDAC as a first try. A first
 /// LDAC try on headphones that turn out to have only aptX HD falls back to aptX HD by itself (after the headphones
 /// are back with macOS: the failed session gave them back). Switching the codec while streaming renegotiates the
 /// stream on the same link (the session's CLOSE + reopen path): no restore, no new takeover, the output stays.
@@ -52,6 +53,8 @@ public final class SessionController: ObservableObject {
         static let address = "headphoneAddress"
         static let quality = "defaultQuality"
         static let qualityMode = "qualityMode"
+        /// Spike knob, no UI: seconds (0…60) between the takeover's transport and START.
+        static let startDelay = "startDelayAfterTakeover"
         /// LDAC sample-rate mask learned from a session, per address; 0 = the session found no LDAC.
         static func ldacRates(_ address: String) -> String { "ldacRates.\(address)" }
         /// The user's codec choice per address (`CodecKind` raw value).
@@ -165,6 +168,9 @@ public final class SessionController: ObservableObject {
     private let log = Logger(subsystem: "HiResBuddy", category: "app")
     /// Address of the headphones being streamed to.
     private var address = ""
+    /// The current session has reached Streaming once: any discovery after that is a reopen's (merged into the
+    /// cache, never replacing it).
+    private var sessionStreamed = false
     private var quitCompletions: [@MainActor () -> Void] = []
     /// The stream's source, kept to hold its rate within the codec's (`limitRates`).
     private var capture: PCMSource?
@@ -201,13 +207,19 @@ public final class SessionController: ObservableObject {
         self.timing = timing
         self.clock = clock
         driverInstalled = switcher.deviceID(named: AudioCapture.deviceName) != nil
-        let mode = defaults.data(forKey: Keys.qualityMode).flatMap { try? JSONDecoder().decode(QualityMode.self, from: $0) }
-            ?? .auto
-        qualityMode = mode
-        if case .manual(let q) = mode {
+        let saved = defaults.object(forKey: Keys.quality).flatMap { $0 as? Int }.flatMap(LDACQuality.init)
+        var mode = defaults.data(forKey: Keys.qualityMode).flatMap { try? JSONDecoder().decode(QualityMode.self, from: $0) }
+        if mode == nil, let saved, LDACQuality.manualCases.contains(saved) {
+            // Stage 1 saved only a manual quality: keep it as the user's choice instead of switching them to Auto.
+            mode = .manual(saved)
+            if let data = try? JSONEncoder().encode(mode) { defaults.set(data, forKey: Keys.qualityMode) }
+        }
+        let resolved = mode ?? .auto
+        qualityMode = resolved
+        if case .manual(let q) = resolved {
             quality = q
         } else {
-            quality = defaults.object(forKey: Keys.quality).flatMap { $0 as? Int }.flatMap(LDACQuality.init) ?? .sq
+            quality = saved ?? .sq
         }
     }
 
@@ -305,7 +317,8 @@ public final class SessionController: ObservableObject {
         let session = makeSession(device)
         self.session = session
         // Spike knob, no UI: `defaults write <app> startDelayAfterTakeover -float 12`
-        session.startDelayAfterTakeover = max(0, UserDefaults.standard.double(forKey: "startDelayAfterTakeover"))
+        session.startDelayAfterTakeover = Self.startDelay(defaults.double(forKey: Keys.startDelay))
+        sessionStreamed = false
         self.capture = capture
         let rate = rateSource.flatMap { LDACSampleRate(rawValue: $0.sampleRate) } ?? .hz48000
         let streamer = Streamer(session: session, codec: codec, sampleRate: rate, quality: quality)
@@ -393,12 +406,15 @@ public final class SessionController: ObservableObject {
             if phase == .connecting {
                 phase = .streaming
                 startWatchingOutput()
+                log.info("streaming: \(self.streamer?.codec.displayName ?? self.codec.displayName, privacy: .public) \(self.streamer?.sampleRate.rawValue ?? 0) Hz, \(String(describing: self.qualityMode), privacy: .public)")
             }
             if let rates = session?.discoveredLDACRates, rates != 0 { rememberLDACRates(rates, for: address) }
-            // Every free endpoint was asked before SET_CONFIGURATION: the discovery is the headphones' whole offer.
-            if let session, session.discoveryComplete {
-                rememberCaps(CodecCapabilities(discovered: session.discoveredCapabilities), for: address)
+            // Every free endpoint was asked before SET_CONFIGURATION: the start's complete discovery is the
+            // headphones' whole offer. A reopen's (rate change, codec switch) only adds to what is known.
+            if let session {
+                learnCaps(from: session, initial: !sessionStreamed)
             }
+            sessionStreamed = true
         case .closed:
             log.info("session closed")
             if phase != .stopping { phase = .error("Наушники закрыли поток") }   // not asked for: say so
@@ -408,12 +424,14 @@ public final class SessionController: ObservableObject {
             let streamedCodec = streamer?.codec ?? codec
             // "No LDAC" only when free sink endpoints answered and none had it; all in use says nothing.
             var offered: CodecCapabilities?
-            if Self.isNoHiResCodec(err), let session, session.discoveredSinkCount > 0, session.discoveryComplete {
-                // every free endpoint was asked: what they offered is the whole picture
+            if Self.isNoHiResCodec(err), let session, session.discoveredSinkCount > 0 {
                 let caps = CodecCapabilities(discovered: session.discoveredCapabilities)
-                rememberCaps(caps, for: address)
-                offered = caps
-                if session.discoveredLDACRates == 0 { rememberLDACRates(0, for: address) }
+                learnCaps(from: session, initial: !sessionStreamed)
+                if session.discoveryComplete && !sessionStreamed {
+                    // every free endpoint was asked at the start: what they offered is the whole picture
+                    offered = caps
+                    if session.discoveredLDACRates == 0 { rememberLDACRates(0, for: address) }
+                }
             }
             // Wait for the return only when the session's restore hook actually ran: on its own failures only
             // after a takeover, on a stop (the Streamer ending the stream) unless the link was already down.
@@ -448,6 +466,7 @@ public final class SessionController: ObservableObject {
     /// over at once.
     private func sessionEnded(failed: Bool, headphonesLeft left: Bool = false, returning: Bool = true) {
         guard streamer != nil, !isReturningHeadphones else { return }
+        log.info("stopped: \(failed ? "failed" : "closed", privacy: .public)\(left ? ", headphones left" : "", privacy: .public)")
         stats = nil
         stopWatchingOutput()
         restoreOutput()
@@ -570,7 +589,11 @@ public final class SessionController: ObservableObject {
             outputDiverted = nil
             return
         }
-        guard id != AudioDeviceID(kAudioObjectUnknown), let name = switcher.name(of: id) else { return }
+        guard id != AudioDeviceID(kAudioObjectUnknown), let name = switcher.name(of: id) else {
+            // No output (unknown, or not an output device): the music goes nowhere it could be taken from.
+            outputDiverted = nil
+            return
+        }
         let bySystem = lastDeviceListChange.map { clock() - $0 <= timing.systemOutputSwitchWindow } ?? false
         if bySystem && autoReapplies < timing.maxAutoReapplies {
             autoReapplies += 1
@@ -632,7 +655,20 @@ public final class SessionController: ObservableObject {
         defaults.data(forKey: Keys.codecCaps(address)).flatMap { try? JSONDecoder().decode(CodecCapabilities.self, from: $0) }
     }
 
-    /// Replaces the cached capabilities with a complete discovery (`HBAVDTPSession.discoveryComplete`).
+    /// What a session found, into the cache: a complete discovery at the stream's start replaces it; any other —
+    /// incomplete (an endpoint did not answer), or a reopen's — is merged in (a codec seen is never forgotten on its
+    /// account: e.g. a reopen's sweep that missed a busy endpoint). Nothing found: nothing to learn.
+    private func learnCaps(from session: HBAVDTPSession, initial: Bool) {
+        let found = CodecCapabilities(discovered: session.discoveredCapabilities)
+        if initial && session.discoveryComplete { return rememberCaps(found, for: address) }
+        guard found != CodecCapabilities() else { return }
+        let known = cachedCaps(address) ?? CodecCapabilities()
+        rememberCaps(CodecCapabilities(ldacRates: known.ldacRates | found.ldacRates,
+                                       aptxHDRates: known.aptxHDRates | found.aptxHDRates,
+                                       aptxHDChannels: known.aptxHDChannels | found.aptxHDChannels), for: address)
+    }
+
+    /// Stores the cached capabilities (see `learnCaps`).
     private func rememberCaps(_ caps: CodecCapabilities, for address: String) {
         guard !address.isEmpty, caps != cachedCaps(address), let data = try? JSONEncoder().encode(caps) else { return }
         defaults.set(data, forKey: Keys.codecCaps(address))
@@ -712,6 +748,11 @@ public final class SessionController: ObservableObject {
     }
 
     // MARK: - Helpers
+
+    /// The start-delay spike knob as given (defaults or CLI): negative, NaN or infinite → 0, at most 60 s.
+    public static func startDelay(_ seconds: Double) -> TimeInterval {
+        seconds.isFinite ? min(max(0, seconds), 60) : 0
+    }
 
     static func isSinkDisconnected(_ err: Error?) -> Bool {
         guard let e = err as NSError? else { return false }
