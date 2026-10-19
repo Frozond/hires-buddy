@@ -340,7 +340,7 @@ public final class SessionController: ObservableObject {
                 streamer.reconfigure(sampleRate: rate)
             }
         }
-        log.info("enable: \(target.name, privacy: .public) \(target.id, privacy: .public), \(self.codec.displayName, privacy: .public), \(String(describing: self.qualityMode), privacy: .public)")
+        log.notice("enable: \(target.name, privacy: .public) \(target.id, privacy: .public), \(self.codec.displayName, privacy: .public), \(String(describing: self.qualityMode), privacy: .public)")
         do { try streamer.start(source: capture) } catch {
             self.streamer = nil
             self.session = nil
@@ -406,7 +406,7 @@ public final class SessionController: ObservableObject {
             if phase == .connecting {
                 phase = .streaming
                 startWatchingOutput()
-                log.info("streaming: \(self.streamer?.codec.displayName ?? self.codec.displayName, privacy: .public) \(self.streamer?.sampleRate.rawValue ?? 0) Hz, \(String(describing: self.qualityMode), privacy: .public)")
+                log.notice("streaming: \(self.streamer?.codec.displayName ?? self.codec.displayName, privacy: .public) \(self.streamer?.sampleRate.rawValue ?? 0) Hz, \(String(describing: self.qualityMode), privacy: .public)")
             }
             if let rates = session?.discoveredLDACRates, rates != 0 { rememberLDACRates(rates, for: address) }
             // Every free endpoint was asked before SET_CONFIGURATION: the start's complete discovery is the
@@ -466,7 +466,7 @@ public final class SessionController: ObservableObject {
     /// over at once.
     private func sessionEnded(failed: Bool, headphonesLeft left: Bool = false, returning: Bool = true) {
         guard streamer != nil, !isReturningHeadphones else { return }
-        log.info("stopped: \(failed ? "failed" : "closed", privacy: .public)\(left ? ", headphones left" : "", privacy: .public)")
+        log.notice("stopped: \(failed ? "failed" : "closed", privacy: .public)\(left ? ", headphones left" : "", privacy: .public)")
         stats = nil
         stopWatchingOutput()
         restoreOutput()
@@ -638,7 +638,7 @@ public final class SessionController: ObservableObject {
     /// then the capture is held within the codec's rates (aptX HD: 44.1/48 kHz).
     private func applyCodecToStream() {
         guard let streamer, phase == .streaming || phase == .connecting else { return }
-        log.info("codec → \(self.codec.displayName, privacy: .public) while streaming: renegotiating on the same link")
+        log.notice("codec → \(self.codec.displayName, privacy: .public) while streaming: renegotiating on the same link")
         streamer.switchCodec(to: codec)
         // capturing: a rate that cannot be set is reported through the source's onFailure, not thrown
         do { try (capture as? RateFollowingSource)?.limitRates(to: codec.supportedRates) } catch {

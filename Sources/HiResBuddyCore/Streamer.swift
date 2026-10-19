@@ -546,11 +546,21 @@ final class StreamEngine: @unchecked Sendable {
     /// No ABR decision before this — the pre-roll and 1 s after its burst goes out, at every (re)start — except on a
     /// pacer drop. ABR still sees every sample (`enabled: false`): libldac wants its Proc every interval.
     private var abrWarmUntil = -Double.infinity
-    /// After a pacer drop: the highest quality ABR may use until `dropCeilingUntil` — one step below the quality that
-    /// was playing when the drop came. Sony's cadence alone climbs back to the quality that dropped within seconds.
-    private var dropCeiling: LDACQuality?
-    private var dropCeilingUntil = -Double.infinity
-    static let dropCeilingSeconds = 60.0
+    /// After a collapse (ABR stepped down, or a pacer drop): the highest quality ABR may use until `ceilingUntil` —
+    /// one step below the quality that was playing when it began. Sony's cadence alone climbs back to the quality
+    /// that collapsed within ~30 s, and a stalling link collapses there again.
+    private var ceiling: LDACQuality?
+    private var ceilingUntil = -Double.infinity
+    /// How long the next ceiling holds: `ceilingHoldSeconds`, doubled (up to `ceilingMaxHoldSeconds`) by each
+    /// collapse under a ceiling or within `ceilingBackoffWindow` after one lifted.
+    private var ceilingHold = StreamEngine.ceilingHoldSeconds
+    private var ceilingLiftedAt = -Double.infinity
+    /// When the current collapse began: its later steps within `collapseBurstSeconds` are the same collapse.
+    private var collapseAt = -Double.infinity
+    static let ceilingHoldSeconds = 60.0
+    static let ceilingMaxHoldSeconds = 600.0
+    static let ceilingBackoffWindow = 120.0
+    static let collapseBurstSeconds = 1.0
     private let makeABR: ABRFactory
     /// Set while the quality mode is `.auto` and ABR is not available (not LDAC's encoder, or ABR failed to set up).
     private var autoQuality: AutoQualityController?
@@ -736,8 +746,7 @@ final class StreamEngine: @unchecked Sendable {
         case .manual(let q):
             autoQuality = nil
             abr = nil
-            dropCeiling = nil
-            dropCeilingUntil = -.infinity
+            clearCeiling()
             setQuality(q)
         }
     }
@@ -755,41 +764,67 @@ final class StreamEngine: @unchecked Sendable {
         lastBacklog = s.backlogBytes
         if let abr { return runABR(abr, s) }
         guard let auto = autoQuality, let q = auto.observe(s) else { return }
-        log.info("auto quality: \(String(describing: self.currentQuality), privacy: .public) → \(String(describing: q), privacy: .public) (backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), write errors \(self.writeErrors), queued \(s.queuedSeconds, format: .fixed(precision: 2)) s)")
+        log.notice("auto quality: \(String(describing: self.currentQuality), privacy: .public) → \(String(describing: q), privacy: .public) (backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), write errors \(self.writeErrors), queued \(s.queuedSeconds, format: .fixed(precision: 2)) s)")
         setQuality(q)
     }
 
     /// One ABR step on a link sample. During the warm-up after a (re)start ABR only records the depth (`enabled:
     /// false`) — the pre-roll goes out as a burst — unless the sample shows a pacer drop.
     ///
-    /// A pacer drop also sets a ceiling one step below the quality that was playing, for `dropCeilingSeconds`
-    /// (a later drop renews it, never raising it). At the ceiling a sample with nothing queued is only recorded
-    /// (ABR could only step up on it); should ABR still end up above the ceiling, the quality is put back to it.
+    /// A collapse — ABR stepping down, or a pacer drop — sets a ceiling one step below the quality that was playing
+    /// when it began (its later steps within `collapseBurstSeconds` are the same collapse). A collapse at or below an
+    /// active ceiling lowers it one step below the quality playing. The ceiling holds `ceilingHoldSeconds`, doubled
+    /// (up to `ceilingMaxHoldSeconds`) by every collapse under a ceiling or within `ceilingBackoffWindow` after the
+    /// last one lifted; a later collapse starts over at `ceilingHoldSeconds`. A manual pick clears it all; a codec
+    /// or encoder switch keeps it (the link is the same). At the ceiling a sample with nothing queued is only
+    /// recorded (ABR could only step up on it); should ABR still end up above the ceiling, the quality is put back.
     private func runABR(_ abr: LDACABR, _ s: LinkSample) {
         let depth = abrDepth.depth(for: s)
         let before = currentQuality
-        if abrDepth.lastSampleDropped {
-            var ceiling = before.ladderStepDown
-            if let held = dropCeiling, s.at < dropCeilingUntil, held.ladderIndex > ceiling.ladderIndex { ceiling = held }
-            dropCeiling = ceiling
-            dropCeilingUntil = s.at + Self.dropCeilingSeconds
-            log.info("auto quality (ABR): pacer drop at \(String(describing: before), privacy: .public): at most \(String(describing: ceiling), privacy: .public) for \(Int(Self.dropCeilingSeconds)) s")
-        } else if dropCeiling != nil, s.at >= dropCeilingUntil {
-            dropCeiling = nil
-            log.info("auto quality (ABR): drop ceiling lifted")
+        if ceiling != nil, s.at >= ceilingUntil {
+            ceiling = nil
+            ceilingLiftedAt = s.at
+            log.notice("auto quality (ABR): ceiling lifted")
         }
+        if abrDepth.lastSampleDropped { collapse(at: s.at, playing: before, pacerDrop: true) }
         let warming = s.at < abrWarmUntil && !abrDepth.lastSampleDropped
-        let atCeiling = dropCeiling.map { before.ladderIndex <= $0.ladderIndex } ?? false
+        let atCeiling = ceiling.map { before.ladderIndex <= $0.ladderIndex } ?? false
         let enabled = !warming && !(atCeiling && depth == 0)
         if let q = abr.process(txQueueDepth: depth, enabled: enabled) {
             storedQuality = q
-            log.info("auto quality (ABR): \(String(describing: before), privacy: .public) → \(String(describing: q), privacy: .public) (TX depth \(depth): overdue \(s.overduePackets), backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), sink delay \(s.sinkDelayMs) ms)")
+            log.notice("auto quality (ABR): \(String(describing: before), privacy: .public) → \(String(describing: q), privacy: .public) (TX depth \(depth): overdue \(s.overduePackets), backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), sink delay \(s.sinkDelayMs) ms)")
+            if q.ladderIndex > before.ladderIndex { collapse(at: s.at, playing: before, pacerDrop: false) }
         }
-        if let ceiling = dropCeiling, currentQuality.ladderIndex < ceiling.ladderIndex {
+        if let ceiling, currentQuality.ladderIndex < ceiling.ladderIndex {
             let above = currentQuality
             setQuality(ceiling)
-            log.info("auto quality (ABR): \(String(describing: above), privacy: .public) → \(String(describing: ceiling), privacy: .public) (held at the drop ceiling)")
+            log.notice("auto quality (ABR): \(String(describing: above), privacy: .public) → \(String(describing: ceiling), privacy: .public) (held at the ceiling)")
         }
+    }
+
+    /// A collapse began on this sample (or continues: then nothing changes) while `before` was playing.
+    private func collapse(at t: Double, playing before: LDACQuality, pacerDrop: Bool) {
+        guard t - collapseAt >= Self.collapseBurstSeconds else { return }   // the same burst
+        collapseAt = t
+        if ceiling != nil || t - ceilingLiftedAt <= Self.ceilingBackoffWindow {
+            ceilingHold = min(ceilingHold * 2, Self.ceilingMaxHoldSeconds)
+        } else {
+            ceilingHold = Self.ceilingHoldSeconds
+        }
+        var next = before.ladderStepDown
+        if let held = ceiling, held.ladderIndex > next.ladderIndex { next = held }   // never raised by a collapse
+        ceiling = next
+        ceilingUntil = t + ceilingHold
+        let what = pacerDrop ? "pacer drop" : "link stalled"
+        log.notice("auto quality (ABR): \(what, privacy: .public) at \(String(describing: before), privacy: .public): at most \(String(describing: next), privacy: .public) for \(Int(self.ceilingHold)) s")
+    }
+
+    private func clearCeiling() {
+        ceiling = nil
+        ceilingUntil = -.infinity
+        ceilingHold = Self.ceilingHoldSeconds
+        ceilingLiftedAt = -.infinity
+        collapseAt = -.infinity
     }
 
     /// Packets queued here that the pacer wanted out more than `overdueGrace` ago (0 before the first send).

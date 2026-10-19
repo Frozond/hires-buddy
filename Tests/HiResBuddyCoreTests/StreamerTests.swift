@@ -726,9 +726,9 @@ final class StreamerTests: XCTestCase {
         XCTAssertEqual(rig.stats.nominalBitrateKbps, 492)
         XCTAssertTrue(rig.stats.autoQuality)
 
-        rig.extra.overduePackets = 0    // the queue drains: back to hq one step at a time
+        rig.extra.overduePackets = 0    // the queue drains: back up one step at a time (sq for the 60 s ceiling)
         var seen: [LDACQuality] = []
-        for _ in 0..<(250 * 60) {       // 60 s
+        for _ in 0..<(250 * 90) {       // 90 s
             rig.tick()
             if seen.last != rig.engine.currentQuality { seen.append(rig.engine.currentQuality) }
         }
@@ -808,6 +808,113 @@ final class StreamerTests: XCTestCase {
         for _ in 0..<175 { rig.tick() }           // to 0.1 s past the warm-up: one enabled sample
         XCTAssertEqual(rig.engine.currentQuality, .sq,
                        "the warm-up's samples are in ABR's history: the average applies at the first enabled sample")
+        _ = rig.finish()
+    }
+
+    /// A link stall as the XM4 shows it: overdue packets for 0.3 s (ABR steps down within it), then a clean link.
+    private func overdueBurst(_ rig: EngineRig) {
+        rig.extra.overduePackets = 10
+        for _ in 0..<75 { rig.tick() }   // three 100 ms samples
+        rig.extra.overduePackets = 0
+    }
+
+    /// Ticks until the quality is `q` (or `limit` seconds pass); the clock time it got there, nil if it did not.
+    private func ticks(_ rig: EngineRig, until q: LDACQuality, within limit: Double) -> Double? {
+        let end = rig.clock.t + limit
+        while rig.clock.t < end {
+            rig.tick()
+            if rig.engine.currentQuality == q { return rig.clock.t }
+        }
+        return nil
+    }
+
+    func testABRCeilingAfterAnOverdueBurst() throws {
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.engine.setMode(.auto)
+        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
+        XCTAssertEqual(rig.engine.currentQuality, .hq)
+        let burstAt = rig.clock.t
+        overdueBurst(rig)
+        XCTAssertGreaterThanOrEqual(rig.engine.currentQuality.ladderIndex, LDACQuality.q0.ladderIndex, "the burst's steps")
+        XCTAssertEqual(rig.stats.dropEvents, 0, "no pacer drop: the ceiling comes from ABR's own step down")
+        var seen: [LDACQuality] = []
+        while rig.clock.t < burstAt + 59 {   // a clean link: Sony's cadence alone would be back at hq within ~30 s
+            rig.tick()
+            if seen.last != rig.engine.currentQuality { seen.append(rig.engine.currentQuality) }
+        }
+        XCTAssertFalse(seen.contains(.hq), "held one step below hq for 60 s: \(seen)")
+        XCTAssertEqual(seen.last, .sq, "climbs to the ceiling, the burst's later steps did not lower it: \(seen)")
+        while rig.clock.t < burstAt + 90 { rig.tick() }
+        XCTAssertEqual(rig.engine.currentQuality, .hq, "the ceiling is lifted after 60 s")
+        _ = rig.finish()
+    }
+
+    func testABRBacksOffAfterRepeatedCollapses() throws {
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.engine.setMode(.auto)
+        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
+        var holds: [Double] = []
+        for _ in 0..<3 {
+            for _ in 0..<1250 { rig.tick() }   // 5 s at hq: well within 120 s of the previous lift
+            XCTAssertEqual(rig.engine.currentQuality, .hq)
+            let burstAt = rig.clock.t
+            overdueBurst(rig)
+            guard let back = ticks(rig, until: .hq, within: 300) else { return XCTFail("no hq again after \(holds)") }
+            holds.append(back - burstAt)
+        }
+        XCTAssertEqual(holds.count, 3)
+        for (hold, expected) in zip(holds, [60.0, 120, 240]) {
+            XCTAssertGreaterThanOrEqual(hold, expected, "held for the doubled time: \(holds)")
+            XCTAssertLessThan(hold, expected + 30, "lifted after it: \(holds)")
+        }
+        // A collapse more than 120 s after the last lift starts over at 60 s.
+        for _ in 0..<(250 * 130) { rig.tick() }
+        XCTAssertEqual(rig.engine.currentQuality, .hq)
+        let burstAt = rig.clock.t
+        overdueBurst(rig)
+        let back = try XCTUnwrap(ticks(rig, until: .hq, within: 300))
+        XCTAssertGreaterThanOrEqual(back - burstAt, 60)
+        XCTAssertLessThan(back - burstAt, 90, "the hold reset to 60 s")
+        _ = rig.finish()
+    }
+
+    func testABRCeilingLowersWhenCollapsingAtTheCeiling() throws {
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.engine.setMode(.auto)
+        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
+        overdueBurst(rig)                  // ceiling sq
+        XCTAssertNotNil(ticks(rig, until: .sq, within: 50), "climbed to the ceiling")
+        overdueBurst(rig)                  // at sq, the ceiling: it lowers to q0 (and the hold doubles to 120 s)
+        let burstAt = rig.clock.t
+        var seen: [LDACQuality] = []
+        while rig.clock.t < burstAt + 100 {
+            rig.tick()
+            if seen.last != rig.engine.currentQuality { seen.append(rig.engine.currentQuality) }
+        }
+        XCTAssertFalse(seen.contains(.sq) || seen.contains(.hq), "held at most at q0: \(seen)")
+        XCTAssertEqual(seen.last, .q0, "climbs to the new ceiling: \(seen)")
+        _ = rig.finish()
+    }
+
+    func testManualPickClearsTheBackoff() throws {
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.engine.setMode(.auto)
+        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
+        overdueBurst(rig)                  // hold 60 s
+        XCTAssertNotNil(ticks(rig, until: .hq, within: 100))
+        for _ in 0..<1250 { rig.tick() }
+        overdueBurst(rig)                  // within 120 s of the lift: hold 120 s, ceiling sq
+        for _ in 0..<(250 * 10) { rig.tick() }
+        rig.engine.setMode(.manual(.hq))   // the user's pick clears the ceiling and the backoff
+        XCTAssertEqual(rig.engine.currentQuality, .hq)
+        rig.engine.setMode(.auto)
+        for _ in 0..<(250 * 5) { rig.tick() }
+        XCTAssertEqual(rig.engine.currentQuality, .hq, "no ceiling left to force it down")
+        let burstAt = rig.clock.t
+        overdueBurst(rig)
+        let back = try XCTUnwrap(ticks(rig, until: .hq, within: 300))
+        XCTAssertGreaterThanOrEqual(back - burstAt, 60)
+        XCTAssertLessThan(back - burstAt, 90, "a fresh 60 s hold, not 240 s")
         _ = rig.finish()
     }
 

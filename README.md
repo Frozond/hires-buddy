@@ -55,8 +55,8 @@ and any app plays through LDAC; the Mac's volume keys keep working.
   writes, pacer drops, and the headphones' Delay Reports when they send them). It starts at 990 and moves
   along libldac's ladder 990 → 660 → 492 → 396 → 330 (492/396 are ABR-only steps; the panel's caption
   shows them) — down at once when the queue backs up, back up one step after a few clean seconds. After a
-  drop (the sender stalled and its backlog was thrown away) Auto stays at least one step below the quality
-  that dropped for 60 s. When ABR cannot be set up, a simpler controller (step down on backlog/drops, up
+  stall Auto holds one step below the quality that stalled (60 s at first), longer each time it recurs (up
+  to 10 min). When ABR cannot be set up, a simpler controller (step down on backlog/drops, up
   after a quiet minute) runs instead. The labels follow the stream's rate (909/606/303 at 44.1/88.2 kHz).
   aptX HD has no quality levels: the picker is hidden and the saved Авто is kept for LDAC.
 - **Sample rate.** The stream follows the rate the player sets on the "HiRes Buddy" device (VOX, Audirvana,
