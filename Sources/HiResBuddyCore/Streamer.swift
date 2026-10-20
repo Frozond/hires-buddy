@@ -555,11 +555,20 @@ final class StreamEngine: @unchecked Sendable {
     /// collapse under a ceiling or within `ceilingBackoffWindow` after one lifted.
     private var ceilingHold = StreamEngine.ceilingHoldSeconds
     private var ceilingLiftedAt = -Double.infinity
+    /// Collapses that began at hq since the last manual pick. After `hqCollapsesBeforeRetire` of them, every later
+    /// collapse at hq holds for `ceilingMaxHoldSeconds`: a link that keeps stalling at 990 kbps also plays it as garbage
+    /// with an empty TX queue (4 min of it on the XM4, 2026-10-19), which ABR's queue depth cannot see.
+    private var hqCollapses = 0
+    /// Last periodic link line under ABR: every `linkReportInterval`, what the depth sensor sees even when ABR
+    /// decides nothing, so a stretch of garbage at an empty queue leaves a trace in the log.
+    private var linkReportAt = -Double.infinity
+    static let linkReportInterval = 5.0
     /// When the current collapse began: its later steps within `collapseBurstSeconds` are the same collapse.
     private var collapseAt = -Double.infinity
     static let ceilingHoldSeconds = 60.0
     static let ceilingMaxHoldSeconds = 600.0
-    static let ceilingBackoffWindow = 120.0
+    static let ceilingBackoffWindow = 600.0
+    static let hqCollapsesBeforeRetire = 3
     static let collapseBurstSeconds = 1.0
     private let makeABR: ABRFactory
     /// Set while the quality mode is `.auto` and ABR is not available (not LDAC's encoder, or ABR failed to set up).
@@ -781,6 +790,10 @@ final class StreamEngine: @unchecked Sendable {
     private func runABR(_ abr: LDACABR, _ s: LinkSample) {
         let depth = abrDepth.depth(for: s)
         let before = currentQuality
+        if s.at - linkReportAt >= Self.linkReportInterval {
+            linkReportAt = s.at
+            log.notice("link (ABR): \(String(describing: before), privacy: .public), TX depth \(depth): overdue \(s.overduePackets), backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), sink delay \(s.sinkDelayMs) ms\(self.ceiling.map { ", at most \(String(describing: $0))" } ?? "", privacy: .public)")
+        }
         if ceiling != nil, s.at >= ceilingUntil {
             ceiling = nil
             ceilingLiftedAt = s.at
@@ -811,12 +824,21 @@ final class StreamEngine: @unchecked Sendable {
         } else {
             ceilingHold = Self.ceilingHoldSeconds
         }
+        var retired = false
+        if before == .hq {
+            hqCollapses += 1
+            if hqCollapses > Self.hqCollapsesBeforeRetire {
+                ceilingHold = Self.ceilingMaxHoldSeconds
+                retired = true
+            }
+        }
         var next = before.ladderStepDown
         if let held = ceiling, held.ladderIndex > next.ladderIndex { next = held }   // never raised by a collapse
         ceiling = next
         ceilingUntil = t + ceilingHold
         let what = pacerDrop ? "pacer drop" : "link stalled"
-        log.notice("auto quality (ABR): \(what, privacy: .public) at \(String(describing: before), privacy: .public): at most \(String(describing: next), privacy: .public) for \(Int(self.ceilingHold)) s")
+        let why = retired ? " (hq collapsed \(hqCollapses) times: retired)" : ""
+        log.notice("auto quality (ABR): \(what, privacy: .public) at \(String(describing: before), privacy: .public): at most \(String(describing: next), privacy: .public) for \(Int(self.ceilingHold)) s\(why, privacy: .public)")
     }
 
     private func clearCeiling() {
@@ -825,6 +847,7 @@ final class StreamEngine: @unchecked Sendable {
         ceilingHold = Self.ceilingHoldSeconds
         ceilingLiftedAt = -.infinity
         collapseAt = -.infinity
+        hqCollapses = 0
     }
 
     /// Packets queued here that the pacer wanted out more than `overdueGrace` ago (0 before the first send).

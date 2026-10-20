@@ -867,14 +867,75 @@ final class StreamerTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(hold, expected, "held for the doubled time: \(holds)")
             XCTAssertLessThan(hold, expected + 30, "lifted after it: \(holds)")
         }
-        // A collapse more than 120 s after the last lift starts over at 60 s.
+        // The fourth collapse at hq, minutes after the last lift: hq is retired for the session's maximum hold.
         for _ in 0..<(250 * 130) { rig.tick() }
+        XCTAssertEqual(rig.engine.currentQuality, .hq)
+        let burstAt = rig.clock.t
+        overdueBurst(rig)
+        let back = try XCTUnwrap(ticks(rig, until: .hq, within: 700))
+        XCTAssertGreaterThanOrEqual(back - burstAt, 600, "hq collapsed three times already: held out for 10 min")
+        XCTAssertLessThan(back - burstAt, 630)
+        _ = rig.finish()
+    }
+
+    func testABRBackoffWindowCoversMinutesBetweenCollapses() throws {
+        // The XM4 near the Mac stall at hq every few minutes (4 min apart on 2026-10-19): a collapse that far after
+        // the last lift must keep doubling the hold, not start over at 60 s.
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.engine.setMode(.auto)
+        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
+        overdueBurst(rig)                  // hold 60 s
+        XCTAssertNotNil(ticks(rig, until: .hq, within: 100))
+        for _ in 0..<(250 * 240) { rig.tick() }   // 4 min at hq after the lift
+        XCTAssertEqual(rig.engine.currentQuality, .hq)
+        let burstAt = rig.clock.t
+        overdueBurst(rig)
+        let back = try XCTUnwrap(ticks(rig, until: .hq, within: 300))
+        XCTAssertGreaterThanOrEqual(back - burstAt, 120, "the hold doubled: the collapse is within the backoff window")
+        XCTAssertLessThan(back - burstAt, 150)
+        _ = rig.finish()
+    }
+
+    func testABRRetiresHQAfterThreeCollapsesThere() throws {
+        // Three collapses at hq in one session: the link cannot carry 990 kbps here, and ABR cannot tell while it
+        // plays garbage with an empty queue (4 min of it on 2026-10-19). From then on hq is held out for the maximum.
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.engine.setMode(.auto)
+        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
+        for _ in 0..<3 {
+            XCTAssertEqual(rig.engine.currentQuality, .hq)
+            overdueBurst(rig)
+            XCTAssertNotNil(ticks(rig, until: .hq, within: 700), "lifted again")
+            for _ in 0..<1250 { rig.tick() }   // 5 s at hq
+        }
+        for _ in 0..<(250 * 650) { rig.tick() }   // 650 s at hq: beyond any backoff window
+        XCTAssertEqual(rig.engine.currentQuality, .hq)
+        let burstAt = rig.clock.t
+        overdueBurst(rig)
+        let back = try XCTUnwrap(ticks(rig, until: .hq, within: 700))
+        XCTAssertGreaterThanOrEqual(back - burstAt, 600, "hq is distrusted for the session, not merely backed off")
+        XCTAssertLessThan(back - burstAt, 630)
+        _ = rig.finish()
+    }
+
+    func testManualPickClearsTheHQRetirement() throws {
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.engine.setMode(.auto)
+        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
+        for _ in 0..<3 {
+            overdueBurst(rig)
+            XCTAssertNotNil(ticks(rig, until: .hq, within: 700))
+            for _ in 0..<1250 { rig.tick() }
+        }
+        rig.engine.setMode(.manual(.hq))   // the user's pick: a fresh session for Auto
+        rig.engine.setMode(.auto)
+        for _ in 0..<(250 * 5) { rig.tick() }
         XCTAssertEqual(rig.engine.currentQuality, .hq)
         let burstAt = rig.clock.t
         overdueBurst(rig)
         let back = try XCTUnwrap(ticks(rig, until: .hq, within: 300))
         XCTAssertGreaterThanOrEqual(back - burstAt, 60)
-        XCTAssertLessThan(back - burstAt, 90, "the hold reset to 60 s")
+        XCTAssertLessThan(back - burstAt, 90, "a fresh 60 s hold: the hq collapses were forgotten")
         _ = rig.finish()
     }
 
