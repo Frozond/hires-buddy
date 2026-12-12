@@ -152,7 +152,9 @@ public final class SessionController: ObservableObject {
     private var session: HBAVDTPSession?
     private let defaults: UserDefaults
     private let listPaired: @MainActor () -> [Headphones]
-    private let makeSession: @MainActor (IOBluetoothDevice) -> HBAVDTPSession
+    /// A session on the headphones with this address, not started; nil when the address is malformed. Takes the address,
+    /// not an IOBluetoothDevice: creating one needs Bluetooth permission, which the tests must not depend on.
+    private let makeSession: @MainActor (String) -> HBAVDTPSession?
     private let makeCapture: @MainActor () throws -> PCMSource
     private let switcher: OutputDeviceSwitcher
     private let isConnected: @MainActor (String) -> Bool
@@ -184,8 +186,8 @@ public final class SessionController: ObservableObject {
 
     init(defaults: UserDefaults,
          listPaired: @escaping @MainActor () -> [Headphones] = { HeadphoneDiscovery.pairedA2DPDevices() },
-         makeSession: @escaping @MainActor (IOBluetoothDevice) -> HBAVDTPSession = {
-             HBAVDTPSession(device: $0, helper: HBTransportHelperClient())
+         makeSession: @escaping @MainActor (String) -> HBAVDTPSession? = { address in
+             IOBluetoothDevice(addressString: address).map { HBAVDTPSession(device: $0, helper: HBTransportHelperClient()) }
          },
          makeCapture: @escaping @MainActor () throws -> PCMSource = {
              try AudioCapture()   // at the device's current rate
@@ -304,7 +306,7 @@ public final class SessionController: ObservableObject {
         do { try rateSource?.limitRates(to: codec.supportedRates) } catch {
             return fail("Не удалось перевести HiRes Buddy на частоту \(codec.displayName) (\(error))")
         }
-        guard let device = IOBluetoothDevice(addressString: target.id) else { return fail("Неверный адрес \(target.id)") }
+        guard let session = makeSession(target.id) else { return fail("Неверный адрес \(target.id)") }
         guard let output = switcher.deviceID(named: AudioCapture.deviceName) else {
             return fail("Устройство HiRes Buddy пропало — переустановите драйвер")
         }
@@ -314,7 +316,6 @@ public final class SessionController: ObservableObject {
         address = target.id
         autoReapplies = 0
         // The driver applies the Mac's volume itself: the Streamer's gain stays 1.
-        let session = makeSession(device)
         self.session = session
         // Spike knob, no UI: `defaults write <app> startDelayAfterTakeover -float 12`
         session.startDelayAfterTakeover = Self.startDelay(defaults.double(forKey: Keys.startDelay))
