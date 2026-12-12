@@ -32,7 +32,7 @@ public struct StreamStats: Sendable {
     public var codecName: String { codec.displayName }
     /// The codec's nominal bitrate: aptX HD's fixed rate (576 kbps at 48 kHz), LDAC's for the quality in use.
     public var nominalBitrateKbps: Int = 0
-    /// Quality is picked by the stream (`QualityMode.auto`: Sony's ABR, or `AutoQualityController` without it).
+    /// Quality is picked by the stream (`QualityMode.auto`: Sony's ABR).
     public var autoQuality: Bool = false
     /// The transport's send backlog (SO_NWRITE) at the last link sample; 0 when the socket does not report it.
     public var backlogBytes: Int = 0
@@ -75,9 +75,6 @@ public extension PCMSource {
 /// included; see `Streamer.encoderMTU`); injectable for tests.
 typealias CodecFactory = (CodecKind, LDACSampleRate, LDACQuality, Int) throws -> any AudioCodec
 
-/// Sets up Sony's ABR on an LDAC encoder for Auto; injectable for tests (a throwing one forces the fallback).
-typealias ABRFactory = @Sendable (LDACEncoder) throws -> LDACABR
-
 /// PCM source → gain → codec (LDAC / aptX HD) → RTP → session transport fd, paced in real time.
 /// Single-use: the session only starts from Idle, so stream again with a new session and a new Streamer.
 /// The codec can be switched mid-stream (`switchCodec(to:)`): the session closes the stream and renegotiates it on the
@@ -87,49 +84,24 @@ public final class Streamer {
     /// The user's quality. Setting it switches to `.manual(quality)`; under `.auto` it keeps the last manual
     /// choice and `stats.quality` shows what is being encoded.
     public var quality: LDACQuality {
-        didSet {
-            if qualityMode != .manual(quality) { qualityMode = .manual(quality) }
-            let q = quality
-            engine?.queue.async { [engine] in engine?.setQuality(q) }
-        }
+        didSet { if qualityMode != .manual(quality) { qualityMode = .manual(quality) } }
     }
 
     /// `.auto`: the stream picks the quality itself from the link's health, sampled every 100 ms — by Sony's LDAC ABR
-    /// (`LDACABR`, fed `ABRQueueDepth`; it may pick the intermediate 492/396 kbps steps), or by
-    /// `AutoQualityController` when ABR cannot be set up — starting at hq when set before `start` and at the current
-    /// quality when switched on mid-stream. Never both at once.
+    /// (`LDACABR`, fed `ABRQueueDepth`; it may pick the intermediate 492/396 kbps steps) — starting at hq when set
+    /// before `start` and at the current quality when switched on mid-stream.
     /// LDAC only: under aptX HD (no quality levels) the mode is kept but not acted on until the stream is LDAC again.
     public var qualityMode: QualityMode {
         didSet {
             guard qualityMode != oldValue else { return }
             if case .manual(let q) = qualityMode, quality != q { quality = q }
             let mode = qualityMode
-            engine?.queue.async { [engine] in engine?.setMode(mode) }
+            engine?.queue.async { [engine] in engine?.quality.setMode(mode) }
         }
     }
 
-    /// The transport's send backlog at the last link sample, as of the last stats report (once per second).
-    public var backlogBytes: Int { stats.backlogBytes }
-
-    /// Test seam: runs between making the new-rate encoder and installing it (`reconfigure(sampleRate:)`).
-    var beforeEncoderInstall: (() -> Void)?
-
-    /// Test seam: makes the Auto controller step down now, as a write error would.
-    func forceAutoStepDown() {
-        guard let engine else { return }
-        engine.queue.sync { engine.forceAutoStepDown() }
-    }
-
-    /// What the engine's encoder and Auto controller are at (for tests).
-    var engineQualities: (encoder: LDACQuality, auto: LDACQuality?)? {
-        engine.map { e in e.queue.sync { (e.currentQuality, e.autoCurrent) } }
-    }
-
-    /// The engine runs Auto: ABR or the fallback controller (for tests).
-    var isAutoQualityActive: Bool { engine.map { e in e.queue.sync { e.isAutoQualityActive } } ?? false }
-
-    /// The engine's Auto runs on Sony's ABR (for tests).
-    var isABRActive: Bool { engine.map { e in e.queue.sync { e.isABRActive } } ?? false }
+    /// The engine runs Auto (for tests).
+    var isAutoQualityActive: Bool { engine.map { e in e.queue.sync { e.quality.isAuto } } ?? false }
 
     /// 0…1, applied to the PCM before encoding.
     public var gain: Float = 1 {
@@ -161,10 +133,6 @@ public final class Streamer {
     /// capped to what the codec can run at (aptX HD: 44.1/48 kHz, so 88.2/96 kHz become 48 kHz).
     public private(set) var sampleRate: LDACSampleRate
     private let makeCodec: CodecFactory
-    /// Test seam: link sampler for a transport fd (default: `LinkBacklogMonitor`).
-    private let makeLinkSampler: LinkSamplerFactory?
-    /// Test seam: Sony's ABR for an LDAC encoder (default: `LDACABR(encoder:)`).
-    private let makeABR: ABRFactory?
     private var delegateProxy: SessionDelegateProxy?
     private var source: PCMSource?
     private var engine: StreamEngine?
@@ -196,15 +164,13 @@ public final class Streamer {
     }
 
     init(session: HBAVDTPSession, codec: CodecKind = .ldac, sampleRate: LDACSampleRate, quality: LDACQuality,
-         makeCodec: @escaping CodecFactory, makeLinkSampler: LinkSamplerFactory? = nil, makeABR: ABRFactory? = nil) {
+         makeCodec: @escaping CodecFactory) {
         self.session = session
         self.codec = codec
         self.sampleRate = codec.cappedRate(sampleRate)
         self.quality = quality
         qualityMode = .manual(quality)
         self.makeCodec = makeCodec
-        self.makeLinkSampler = makeLinkSampler
-        self.makeABR = makeABR
         stats = StreamStats(packets: 0, dropEvents: 0, bitrateKbps: 0, sampleRate: self.sampleRate.rawValue,
                             quality: quality, uptime: 0, bufferSeconds: 0, writeErrors: 0,
                             backpressureTicks: 0, inputOverflows: 0, discardedFrames: 0, codec: codec)
@@ -219,10 +185,9 @@ public final class Streamer {
         let startQuality = qualityMode == .auto ? LDACQuality.hq : quality
         encoderMTU = Self.encoderMTU(transportMTU: session.transportMTU, codec: codec)
         let engine = StreamEngine(encoder: try makeCodec(codec, sampleRate, startQuality, encoderMTU), quality: quality,
-                                  sampleRate: sampleRate.rawValue, makeLinkSampler: makeLinkSampler,
-                                  makeABR: makeABR)
+                                  sampleRate: sampleRate.rawValue)
         engine.sinkDelayMs = Int(session.sinkDelayTenthsMs / 10)
-        engine.setMode(qualityMode)
+        engine.quality.setMode(qualityMode)
         engine.gain = max(0, min(1, gain))
         engine.onStats = { [weak self] s in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.publish(s) } }
@@ -314,7 +279,7 @@ public final class Streamer {
         guard session.state == .streaming, !session.reconfiguring else { return !codecDue }
         let target = sampleRate, kind = codec
         let (currentKind, currentRate, currentQuality) = engine.queue.sync {
-            (engine.codecKind, engine.sampleRate, engine.currentQuality)
+            (engine.codecKind, engine.sampleRate, engine.quality.current)
         }
         guard kind != currentKind || target.rawValue != currentRate else { return true }
         let newCodec = kind != currentKind
@@ -328,7 +293,6 @@ public final class Streamer {
             fail(StreamFailure.encoderFailed(error))
             return true
         }
-        beforeEncoderInstall?()
         let bit = target.avdtpBit
         if newCodec {
             session.switchCodec(to: kind.config, sampleRateBit: bit)
@@ -352,7 +316,7 @@ public final class Streamer {
     /// after OPEN and changes on a reopen. YES when the encoder was replaced (the engine is then paused).
     @discardableResult
     private func fitEncoderToTransport(_ engine: StreamEngine) -> Bool {
-        let (kind, hz, q) = engine.queue.sync { (engine.codecKind, engine.sampleRate, engine.currentQuality) }
+        let (kind, hz, q) = engine.queue.sync { (engine.codecKind, engine.sampleRate, engine.quality.current) }
         let transportMTU = session.transportMTU
         if kind == .ldac, transportMTU > 0, Int(transportMTU) < Self.defaultMTU, !loggedSmallMTU {
             loggedSmallMTU = true
@@ -456,19 +420,6 @@ private final class SessionDelegateProxy: NSObject, HBAVDTPSessionDelegate, @unc
     }
 }
 
-/// The sender's counters handed to the link sampler.
-struct LinkCounters {
-    var writeErrors: Int
-    var backpressureTicks: Int
-    var queuedSeconds: Double
-    var dropEvents: Int
-    var overduePackets: Int = 0
-    var sinkDelayMs: Int = 0
-}
-
-/// Makes the link sampler for a transport fd; the sampler is called on the stream queue.
-typealias LinkSamplerFactory = @Sendable (Int32) -> (LinkCounters) -> LinkSample
-
 /// Everything below runs on `queue` only (state is not locked). Internal for tests, which drive it on a fake clock
 /// (`now`, `start(fd:timers: false)`, `pump()`, `checkLink()`).
 final class StreamEngine: @unchecked Sendable {
@@ -499,12 +450,11 @@ final class StreamEngine: @unchecked Sendable {
 
     private let log = Logger(subsystem: "HiResBuddy", category: "stream")
     private var encoder: any AudioCodec
-    /// The last quality set (manual or by Auto): kept across an aptX HD stretch, which has no quality of its own.
-    private var storedQuality: LDACQuality
-    private var mode: QualityMode = .manual(.hq)
+    /// The mode, the pick and Auto; changes `encoder` itself. On `queue` only, like everything here.
+    let quality: StreamQuality
     private(set) var sampleRate: Int
     private var pacer: StreamPacer
-    /// Pacer drop events of the pacers replaced by rate switches (stats and the link sampler see the total).
+    /// Pacer drop events of the pacers replaced by rate switches (stats and the link samples carry the total).
     private var earlierDropEvents = 0
     private var dropEvents: Int { earlierDropEvents + pacer.dropEvents }
     private var packetizer = RTPPacketizer()
@@ -534,69 +484,23 @@ final class StreamEngine: @unchecked Sendable {
     private var failingSince: Double?   // first of the current run of failed writes
     private var windowBytes = 0
     private var windowStart = 0.0
-    private let makeLinkSampler: LinkSamplerFactory
     /// The engine's clock (seconds): pacing, warm-ups, stats.
     private let now: @Sendable () -> Double
-    private var sampleLink: ((LinkCounters) -> LinkSample)?
     private var linkTimer: DispatchSourceTimer?
     private var lastBacklog = 0
-    /// Under `.auto` with LDAC: Sony's ABR, driven by `abrDepth` every link sample.
-    private var abr: LDACABR?
-    private var abrDepth = ABRQueueDepth()
-    /// No ABR decision before this — the pre-roll and 1 s after its burst goes out, at every (re)start — except on a
-    /// pacer drop. ABR still sees every sample (`enabled: false`): libldac wants its Proc every interval.
-    private var abrWarmUntil = -Double.infinity
-    /// After a collapse (ABR stepped down, or a pacer drop): the highest quality ABR may use until `ceilingUntil` —
-    /// one step below the quality that was playing when it began. Sony's cadence alone climbs back to the quality
-    /// that collapsed within ~30 s, and a stalling link collapses there again.
-    private var ceiling: LDACQuality?
-    private var ceilingUntil = -Double.infinity
-    /// How long the next ceiling holds: `ceilingHoldSeconds`, doubled (up to `ceilingMaxHoldSeconds`) by each
-    /// collapse under a ceiling or within `ceilingBackoffWindow` after one lifted.
-    private var ceilingHold = StreamEngine.ceilingHoldSeconds
-    private var ceilingLiftedAt = -Double.infinity
-    /// Collapses that began at hq since the last manual pick. After `hqCollapsesBeforeRetire` of them, every later
-    /// collapse at hq holds for `ceilingMaxHoldSeconds`: a link that keeps stalling at 990 kbps also plays it as garbage
-    /// with an empty TX queue (4 min of it on the XM4, 2026-10-19), which ABR's queue depth cannot see.
-    private var hqCollapses = 0
-    /// Last periodic link line under ABR: every `linkReportInterval`, what the depth sensor sees even when ABR
-    /// decides nothing, so a stretch of garbage at an empty queue leaves a trace in the log.
-    private var linkReportAt = -Double.infinity
-    static let linkReportInterval = 5.0
-    /// When the current collapse began: its later steps within `collapseBurstSeconds` are the same collapse.
-    private var collapseAt = -Double.infinity
-    static let ceilingHoldSeconds = 60.0
-    static let ceilingMaxHoldSeconds = 600.0
-    static let ceilingBackoffWindow = 600.0
-    static let hqCollapsesBeforeRetire = 3
-    static let collapseBurstSeconds = 1.0
-    private let makeABR: ABRFactory
-    /// Set while the quality mode is `.auto` and ABR is not available (not LDAC's encoder, or ABR failed to set up).
-    private var autoQuality: AutoQualityController?
     /// The sink's playback delay from its last Delay Report, in ms (0: unknown); set from the main queue's callback.
     var sinkDelayMs = 0
-    private static let linkSampleIntervalMs = 100
-    private static let linkSampleInterval = DispatchTimeInterval.milliseconds(linkSampleIntervalMs)
+    private static let linkSampleInterval = DispatchTimeInterval.milliseconds(StreamQuality.sampleIntervalMs)
     /// Queued packets count as overdue (transport backlog, for ABR) once due for longer than this: more than two
     /// 4 ms send ticks, so timer jitter on a healthy link reads as an empty TX queue.
     private static let overdueGrace = 0.010
 
-    init(encoder: any AudioCodec, quality: LDACQuality, sampleRate: Int, makeLinkSampler: LinkSamplerFactory? = nil,
-         makeABR: ABRFactory? = nil,
+    init(encoder: any AudioCodec, quality: LDACQuality, sampleRate: Int,
          now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }) {
         self.encoder = encoder
-        self.makeABR = makeABR ?? { try LDACABR(encoder: $0, intervalMs: StreamEngine.linkSampleIntervalMs) }
-        storedQuality = (encoder as? QualityAdjustable)?.quality ?? quality
+        self.quality = StreamQuality(encoder: encoder, quality: quality, now: now)
         self.sampleRate = sampleRate
         self.now = now
-        self.makeLinkSampler = makeLinkSampler ?? { fd in
-            let monitor = LinkBacklogMonitor(fd: fd, now: now)
-            return { c in
-                monitor.sample(writeErrors: c.writeErrors, backpressureTicks: c.backpressureTicks,
-                               queuedSeconds: c.queuedSeconds, dropEvents: c.dropEvents,
-                               overduePackets: c.overduePackets, sinkDelayMs: c.sinkDelayMs)
-            }
-        }
         // Transmission starts 2×lead after the first packet: lead goes out at once (the sink's cushion), and lead
         // stays queued here so that source/scheduling jitter below that is absorbed instead of reaching the sink.
         pacer = Self.makePacer(sampleRate: sampleRate, samplesPerFrame: encoder.samplesPerFrame, now: now)
@@ -609,55 +513,21 @@ final class StreamEngine: @unchecked Sendable {
                     prerollSeconds: prerollSeconds, now: now)
     }
 
-    var currentQuality: LDACQuality { (encoder as? QualityAdjustable)?.quality ?? storedQuality }
     var codecKind: CodecKind { encoder.kind }
-    var autoCurrent: LDACQuality? { abr != nil ? currentQuality : autoQuality?.current }
-
-    /// Test seam: Auto steps down one level — ABR: a dangerous-trend depth (5 packets, growing); the controller: a
-    /// write-error sample pair.
-    func forceAutoStepDown() {
-        if let abr {
-            if let q = abr.process(txQueueDepth: 5, enabled: true) { storedQuality = q }
-            return
-        }
-        guard let auto = autoQuality else { return }
-        let t = now()
-        _ = auto.observe(LinkSample(backlogBytes: 0, writeErrors: 0, backpressureTicks: 0, queuedSeconds: 0,
-                                    dropEvents: 0, at: t))
-        if let q = auto.observe(LinkSample(backlogBytes: 0, writeErrors: 1, backpressureTicks: 0, queuedSeconds: 0,
-                                           dropEvents: 0, at: t)) {
-            setQuality(q)
-        }
-    }
 
     /// A new source rate or codec: paused until `resume(fd:)`; what is queued or pending (old encoder) is dropped,
     /// the pacer is rebuilt for the new rate and the pre-roll starts over on resume. Counters, the RTP sequence and
-    /// timestamps carry on. Same codec: the quality (Auto's included) carries over. Another codec: Auto restarts on
-    /// LDAC (from the new encoder's hq) and stops under aptX HD. `renegotiated` false (the same stream, only resized
-    /// for the transport's MTU): the sink's delay and its floor are kept.
+    /// timestamps carry on; what becomes of the quality is `StreamQuality.use`'s business. `renegotiated` false (the
+    /// same stream, only resized for the transport's MTU): the sink's delay is kept.
     func switchEncoder(_ encoder: any AudioCodec, sampleRate: Int, renegotiated: Bool = true) {
         setPaused(true)
         discardQueue()   // never sent (old encoder): counted, and the sink sees the sequence continue
         discard(pcmFrames: pending.count / 2)
         pending.removeAll(keepingCapacity: true)
-        let sameCodec = encoder.kind == self.encoder.kind
-        // The encoder was made on the main queue from a snapshot of the quality; Auto may have stepped since.
-        let wanted = autoQuality?.current ?? currentQuality
-        let hadABR = abr != nil
         self.encoder = encoder
-        abr = nil   // it drives the old encoder's handle
+        quality.use(encoder, renegotiated: renegotiated)
         // the session renegotiates the stream: its Delay Reports start over (the session cleared its value too)
-        if renegotiated {
-            abrDepth.resetDelayFloor()
-            sinkDelayMs = 0
-        }
-        if sameCodec {
-            if (encoder as? QualityAdjustable)?.quality != wanted { setQuality(wanted) }
-            if hadABR { setMode(mode) }   // ABR again, on the new encoder (the queue was cleared: fresh history)
-        } else {
-            autoQuality = nil
-            setMode(mode)
-        }
+        if renegotiated { sinkDelayMs = 0 }
         self.sampleRate = sampleRate
         earlierDropEvents += pacer.dropEvents
         pacer = Self.makePacer(sampleRate: sampleRate, samplesPerFrame: encoder.samplesPerFrame, now: now)
@@ -665,12 +535,11 @@ final class StreamEngine: @unchecked Sendable {
     }
 
     /// Back to Streaming. The transport may be a new socket (a reconfigure that reopened the stream) even under the
-    /// same fd number, so it is always set up again (non-blocking, no SIGPIPE) and the link sampler rebuilt.
+    /// same fd number, so it is always set up again (non-blocking, no SIGPIPE).
     func resume(fd newFD: Int32) {
         if isRunning, newFD >= 0 {
             if newFD != fd { log.info("transport moved to fd \(newFD)") }
             prepare(newFD)
-            sampleLink = makeLinkSampler(newFD)
             failingSince = nil
         }
         setPaused(false)
@@ -691,7 +560,6 @@ final class StreamEngine: @unchecked Sendable {
         isRunning = true
         startTime = now()
         windowStart = startTime
-        sampleLink = makeLinkSampler(fd)
         guard timers else { return }
         sendTimer = makeTimer(every: .milliseconds(4)) { $0.pump() }
         statsTimer = makeTimer(every: .seconds(1), firstAfter: .seconds(1)) { $0.reportStats() }
@@ -706,7 +574,6 @@ final class StreamEngine: @unchecked Sendable {
         sendTimer = nil
         statsTimer = nil
         linkTimer = nil
-        sampleLink = nil
         fd = -1
         queued.removeAll()
         queuedFrames = 0
@@ -722,132 +589,18 @@ final class StreamEngine: @unchecked Sendable {
             discard(pcmFrames: pending.count / 2)
             pending.removeAll(keepingCapacity: true)
             pacerStarted = false
-            autoQuality?.streamRestarted()   // the pause was neither quiet nor congestion (again at the next send)
-            abr?.reset()                     // the TX queue was cleared: ABR's history starts over
-            abrDepth.reset()
+            quality.queueCleared()
         }
     }
 
-    /// `.auto` keeps an existing ABR or controller (and its history); `.manual` drops it and applies the quality.
-    /// Auto on LDAC's encoder runs Sony's ABR; only when ABR cannot be set up (or the encoder is another adjustable
-    /// codec) does `AutoQualityController` run instead. A codec without quality levels (aptX HD) runs neither; the
-    /// mode is remembered for the next encoder.
-    func setMode(_ mode: QualityMode) {
-        self.mode = mode
-        switch mode {
-        case .auto:
-            guard let adjustable = encoder as? QualityAdjustable else { autoQuality = nil; abr = nil; return }
-            guard abr == nil, autoQuality == nil else { return }
-            if let ldac = encoder as? LDACEncoder {
-                do {
-                    abr = try makeABR(ldac)
-                    abrDepth.reset()
-                    if pacerStarted { abrWarmUntil = now() + AutoQualityController.warmUp }   // mid-stream
-                    return
-                } catch {
-                    log.error("LDAC ABR unavailable (\(String(describing: error), privacy: .public)): Auto falls back to its own controller")
-                }
-            }
-            autoQuality = AutoQualityController(now: now,
-                                                start: adjustable.quality,
-                                                queueTarget: Self.prerollSeconds - Self.leadSeconds)
-            if pacerStarted { autoQuality?.streamRestarted() }
-        case .manual(let q):
-            autoQuality = nil
-            abr = nil
-            clearCeiling()
-            setQuality(q)
-        }
-    }
-
-    var isAutoQualityActive: Bool { autoQuality != nil || abr != nil }
-    var isABRActive: Bool { abr != nil }
-
-    /// Every 100 ms while sending: samples the link and, under `.auto`, lets the controller switch the quality.
+    /// Every 100 ms while sending: samples the link and has `quality` judge it.
     /// Not while suspended or before the first send (nothing is written then, so the link says nothing).
     func checkLink() {
-        guard isRunning, !paused, pacerStarted, let sampleLink else { return }
-        let s = sampleLink(LinkCounters(writeErrors: writeErrors, backpressureTicks: backpressureTicks,
-                                        queuedSeconds: queuedSeconds, dropEvents: dropEvents,
-                                        overduePackets: overduePackets, sinkDelayMs: sinkDelayMs))
-        lastBacklog = s.backlogBytes
-        if let abr { return runABR(abr, s) }
-        guard let auto = autoQuality, let q = auto.observe(s) else { return }
-        log.notice("auto quality: \(String(describing: self.currentQuality), privacy: .public) → \(String(describing: q), privacy: .public) (backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), write errors \(self.writeErrors), queued \(s.queuedSeconds, format: .fixed(precision: 2)) s)")
-        setQuality(q)
-    }
-
-    /// One ABR step on a link sample. During the warm-up after a (re)start ABR only records the depth (`enabled:
-    /// false`) — the pre-roll goes out as a burst — unless the sample shows a pacer drop.
-    ///
-    /// A collapse — ABR stepping down, or a pacer drop — sets a ceiling one step below the quality that was playing
-    /// when it began (its later steps within `collapseBurstSeconds` are the same collapse). A collapse at or below an
-    /// active ceiling lowers it one step below the quality playing. The ceiling holds `ceilingHoldSeconds`, doubled
-    /// (up to `ceilingMaxHoldSeconds`) by every collapse under a ceiling or within `ceilingBackoffWindow` after the
-    /// last one lifted; a later collapse starts over at `ceilingHoldSeconds`. A manual pick clears it all; a codec
-    /// or encoder switch keeps it (the link is the same). At the ceiling a sample with nothing queued is only
-    /// recorded (ABR could only step up on it); should ABR still end up above the ceiling, the quality is put back.
-    private func runABR(_ abr: LDACABR, _ s: LinkSample) {
-        let depth = abrDepth.depth(for: s)
-        let before = currentQuality
-        if s.at - linkReportAt >= Self.linkReportInterval {
-            linkReportAt = s.at
-            log.notice("link (ABR): \(String(describing: before), privacy: .public), TX depth \(depth): overdue \(s.overduePackets), backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), sink delay \(s.sinkDelayMs) ms\(self.ceiling.map { ", at most \(String(describing: $0))" } ?? "", privacy: .public)")
-        }
-        if ceiling != nil, s.at >= ceilingUntil {
-            ceiling = nil
-            ceilingLiftedAt = s.at
-            log.notice("auto quality (ABR): ceiling lifted")
-        }
-        if abrDepth.lastSampleDropped { collapse(at: s.at, playing: before, pacerDrop: true) }
-        let warming = s.at < abrWarmUntil && !abrDepth.lastSampleDropped
-        let atCeiling = ceiling.map { before.ladderIndex <= $0.ladderIndex } ?? false
-        let enabled = !warming && !(atCeiling && depth == 0)
-        if let q = abr.process(txQueueDepth: depth, enabled: enabled) {
-            storedQuality = q
-            log.notice("auto quality (ABR): \(String(describing: before), privacy: .public) → \(String(describing: q), privacy: .public) (TX depth \(depth): overdue \(s.overduePackets), backlog \(s.backlogBytes) B, backpressure \(self.backpressureTicks), drops \(s.dropEvents), sink delay \(s.sinkDelayMs) ms)")
-            if q.ladderIndex > before.ladderIndex { collapse(at: s.at, playing: before, pacerDrop: false) }
-        }
-        if let ceiling, currentQuality.ladderIndex < ceiling.ladderIndex {
-            let above = currentQuality
-            setQuality(ceiling)
-            log.notice("auto quality (ABR): \(String(describing: above), privacy: .public) → \(String(describing: ceiling), privacy: .public) (held at the ceiling)")
-        }
-    }
-
-    /// A collapse began on this sample (or continues: then nothing changes) while `before` was playing.
-    private func collapse(at t: Double, playing before: LDACQuality, pacerDrop: Bool) {
-        guard t - collapseAt >= Self.collapseBurstSeconds else { return }   // the same burst
-        collapseAt = t
-        if ceiling != nil || t - ceilingLiftedAt <= Self.ceilingBackoffWindow {
-            ceilingHold = min(ceilingHold * 2, Self.ceilingMaxHoldSeconds)
-        } else {
-            ceilingHold = Self.ceilingHoldSeconds
-        }
-        var retired = false
-        if before == .hq {
-            hqCollapses += 1
-            if hqCollapses > Self.hqCollapsesBeforeRetire {
-                ceilingHold = Self.ceilingMaxHoldSeconds
-                retired = true
-            }
-        }
-        var next = before.ladderStepDown
-        if let held = ceiling, held.ladderIndex > next.ladderIndex { next = held }   // never raised by a collapse
-        ceiling = next
-        ceilingUntil = t + ceilingHold
-        let what = pacerDrop ? "pacer drop" : "link stalled"
-        let why = retired ? " (hq collapsed \(hqCollapses) times: retired)" : ""
-        log.notice("auto quality (ABR): \(what, privacy: .public) at \(String(describing: before), privacy: .public): at most \(String(describing: next), privacy: .public) for \(Int(self.ceilingHold)) s\(why, privacy: .public)")
-    }
-
-    private func clearCeiling() {
-        ceiling = nil
-        ceilingUntil = -.infinity
-        ceilingHold = Self.ceilingHoldSeconds
-        ceilingLiftedAt = -.infinity
-        collapseAt = -.infinity
-        hqCollapses = 0
+        guard isRunning, !paused, pacerStarted else { return }
+        lastBacklog = socketBacklog(of: fd)
+        quality.judge(LinkSample(backlogBytes: lastBacklog, backpressureTicks: backpressureTicks,
+                                 dropEvents: dropEvents, overduePackets: overduePackets, sinkDelayMs: sinkDelayMs,
+                                 at: now()))
     }
 
     /// Packets queued here that the pacer wanted out more than `overdueGrace` ago (0 before the first send).
@@ -863,14 +616,6 @@ final class StreamEngine: @unchecked Sendable {
             ahead += Double(p.frames) * secondsPerFrame
         }
         return count
-    }
-
-    func setQuality(_ q: LDACQuality) {
-        guard let adjustable = encoder as? QualityAdjustable else { storedQuality = q; return }
-        do {
-            try adjustable.setQuality(q)
-            storedQuality = q
-        } catch { log.error("quality switch to \(String(describing: q)) failed: \(error)") }
     }
 
     /// Cuts the block into 128-frame chunks, applies gain, encodes, and queues RTP packets.
@@ -964,8 +709,7 @@ final class StreamEngine: @unchecked Sendable {
                 pacer.start()
                 pacerStarted = true
                 framesAtPacerStart = framesSent
-                autoQuality?.streamRestarted()   // the pre-roll goes out as a burst: warm-up
-                abrWarmUntil = now() + Self.prerollSeconds + AutoQualityController.warmUp   // 1 s after the burst
+                quality.sendingStarts(preroll: Self.prerollSeconds)
             }
             let drops = pacer.dropEvents
             let due = pacer.shouldSend(framesAlreadySent: framesSent - framesAtPacerStart)
@@ -973,10 +717,9 @@ final class StreamEngine: @unchecked Sendable {
                 // The sender stalled: drop the backlog instead of bursting it (latency must not accumulate), and
                 // re-arm the pre-roll. Without it sending would go on in real time with nothing queued and no lead
                 // at the sink, so every later hiccup would be heard; this way the sink gets one ~0.5 s gap and
-                // then its cushion back. Auto sees the drop and the refill (not quiet; warm-up at the restart).
+                // then its cushion back. Auto sees the drop at the next link sample, despite the restart's warm-up.
                 discardQueue()
                 pacerStarted = false
-                autoQuality?.streamDropped()
                 return
             }
             guard due else { return }
@@ -1036,7 +779,7 @@ final class StreamEngine: @unchecked Sendable {
             dropEvents: dropEvents,
             bitrateKbps: Int((Double(windowBytes) * 8 / 1000 / elapsed).rounded()),
             sampleRate: sampleRate,
-            quality: currentQuality,
+            quality: quality.current,
             uptime: now - startTime,
             bufferSeconds: queuedSeconds,
             writeErrors: writeErrors,
@@ -1048,7 +791,7 @@ final class StreamEngine: @unchecked Sendable {
             lostSeconds: lostSeconds,
             codec: encoder.kind,
             nominalBitrateKbps: encoder.nominalBitrateKbps,
-            autoQuality: isAutoQualityActive,
+            autoQuality: quality.isAuto,
             backlogBytes: lastBacklog,
             sinkDelayMs: sinkDelayMs)
     }
@@ -1062,11 +805,4 @@ final class StreamEngine: @unchecked Sendable {
         t.resume()
         return t
     }
-}
-
-extension LDACQuality {
-    /// Position on libldac's ladder, best first: hq 0, sq 1, q0 2, q1 3, mq 4.
-    var ladderIndex: Int { Self.allCases.firstIndex(of: self) ?? 0 }
-    /// One step towards connection on the ladder (mq stays mq).
-    var ladderStepDown: LDACQuality { Self.allCases[min(ladderIndex + 1, Self.allCases.count - 1)] }
 }

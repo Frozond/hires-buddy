@@ -319,23 +319,6 @@ final class StreamerTests: XCTestCase {
         XCTAssertEqual(seqs, (0..<seqs.count).map { UInt16($0) }, "no sequence gap")
     }
 
-    func testEncoderSwapKeepsAutoQuality() throws {
-        let h = try Harness()
-        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq)
-        streamer.qualityMode = .auto
-        try streamer.start(source: SineSource(rate: 48000, seconds: 3, preroll: 0.3))
-        spin(0.3)
-        XCTAssertTrue(streamer.engineQualities! == (.hq, .hq))
-        // Auto steps down after the new-rate encoder was made (at hq) but before it is installed
-        streamer.beforeEncoderInstall = { streamer.forceAutoStepDown() }
-        streamer.reconfigure(sampleRate: .hz96000)
-        guard let q = streamer.engineQualities else { return XCTFail("no engine") }
-        XCTAssertEqual(q.auto, .sq)
-        XCTAssertEqual(q.encoder, q.auto, "the installed encoder follows the controller")
-        streamer.stop()
-        _ = h.reader.finish()
-    }
-
     /// Each RTP timestamp advances by the previous packet's LDAC frames × 128 samples (48 kHz).
     private func assertTimestampsFollowFrames(_ packets: [[UInt8]], file: StaticString = #filePath, line: UInt = #line) {
         let stamps = packets.map { $0[4..<8].reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
@@ -348,60 +331,29 @@ final class StreamerTests: XCTestCase {
         }
     }
 
-    private static func congestedLink(backlog: Int) -> LinkSamplerFactory {
-        { _ in { c in
-            LinkSample(backlogBytes: backlog, writeErrors: c.writeErrors, backpressureTicks: c.backpressureTicks,
-                       queuedSeconds: c.queuedSeconds, dropEvents: c.dropEvents, at: ProcessInfo.processInfo.systemUptime)
-        } }
-    }
-
-    func testAutoModeStepsDownOnACongestedLink() throws {
-        let h = try Harness()
+    func testAutoStartsAtHQAndStepsDownWhenTheTransportStalls() throws {
+        let h = try Harness(receiveBuffer: 8192, readerDelay: 2.4)   // ~11 packets fit, then every write is refused
         nonisolated(unsafe) var startQuality: LDACQuality?
-        // the fallback controller (ABR could not be set up); ABR on a congested link: testAutoUsesABRForLDAC
         let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .sq,
-                                makeCodec: { _, rate, q, _ in startQuality = q; return try LDACEncoder(sampleRate: rate, quality: q) },
-                                makeLinkSampler: Self.congestedLink(backlog: 20_000), makeABR: { _ in throw NoABR() })
+                                makeCodec: { _, rate, q, _ in startQuality = q; return try LDACEncoder(sampleRate: rate, quality: q) })
         streamer.qualityMode = .auto
         var reports: [StreamStats] = []
         streamer.onStats = { reports.append($0) }
         try streamer.start(source: SineSource(rate: 48000, seconds: 4, preroll: 0.3))
-        spin(2.6)
+        spin(2.3)
         streamer.stop()
         _ = h.reader.finish()
-        XCTAssertEqual(startQuality, .hq, "auto starts at the top")
-        XCTAssertEqual(reports.first?.quality, .hq, "1 s warm-up after the first send, then 3 congested samples")
-        XCTAssertEqual(reports.last?.quality, .sq)
-        XCTAssertFalse(reports.contains { $0.quality == .mq }, "the next step waits out the 5 s hold")
-        XCTAssertEqual(reports.last?.autoQuality, true)
-        XCTAssertFalse(streamer.isABRActive, "the controller runs instead")
-        XCTAssertEqual(reports.last?.backlogBytes, 20_000)
-        XCTAssertEqual(streamer.backlogBytes, 20_000)
+        XCTAssertEqual(startQuality, .hq, "not at the last pick")
+        guard let last = reports.last else { return XCTFail("no stats") }
+        XCTAssertGreaterThan(last.backpressureTicks, 0)
+        XCTAssertTrue(last.autoQuality)
+        XCTAssertLessThan(last.nominalBitrateKbps, 660, "two steps down at once")
         XCTAssertEqual(streamer.qualityMode, .auto)
-    }
-
-    func testManualModeIgnoresTheLink() throws {
-        let h = try Harness()
-        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq,
-                                makeCodec: { try LDACEncoder(sampleRate: $1, quality: $2, mtu: $3) },
-                                makeLinkSampler: Self.congestedLink(backlog: 20_000))
-        var reports: [StreamStats] = []
-        streamer.onStats = { reports.append($0) }
-        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
-        spin(1.3)
-        XCTAssertFalse(streamer.isAutoQualityActive)
-        streamer.stop()
-        _ = h.reader.finish()
-        XCTAssertEqual(reports.first?.quality, .hq)
-        XCTAssertEqual(reports.first?.autoQuality, false)
-        XCTAssertEqual(reports.first?.backlogBytes, 20_000, "the backlog is reported in manual mode too")
     }
 
     func testManualQualityMidStreamTurnsAutoOff() throws {
         let h = try Harness()
-        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq,
-                                makeCodec: { try LDACEncoder(sampleRate: $1, quality: $2, mtu: $3) },
-                                makeLinkSampler: Self.congestedLink(backlog: 0))
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq)
         streamer.qualityMode = .auto
         try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
         spin(0.2)
@@ -637,6 +589,26 @@ final class StreamerTests: XCTestCase {
         XCTAssertEqual(streamer.stats.sampleRate, 48000)
     }
 
+    func testSwitchingToLDACUnderAutoStartsAtHQ() throws {
+        let h = try Harness()
+        var madeAt: [LDACQuality] = []
+        let streamer = Streamer(session: h.session, codec: .aptxHD, sampleRate: .hz48000, quality: .sq,
+                                makeCodec: { kind, rate, q, _ in
+            guard kind == .ldac else { return FakeAptXCodec() }
+            madeAt.append(q)
+            return try LDACEncoder(sampleRate: rate, quality: q)
+        })
+        streamer.qualityMode = .auto
+        try streamer.start(source: SineSource(rate: 48000, seconds: 1, preroll: 0.3))
+        spin(0.2)
+        XCTAssertFalse(streamer.isAutoQualityActive)
+        streamer.switchCodec(to: .ldac)
+        XCTAssertEqual(madeAt, [.hq], "not at the last pick")
+        XCTAssertTrue(streamer.isAutoQualityActive)
+        streamer.stop()
+        _ = h.reader.finish()
+    }
+
     // MARK: - Engine on a fake clock
 
     func testPrerollRestartsAfterDrop() throws {
@@ -689,308 +661,133 @@ final class StreamerTests: XCTestCase {
         }
     }
 
-    func testAutoStepsDownOnADropDespiteThePrerollRestart() throws {
-        // the re-armed pre-roll restarts Auto's runs before the next link sample: the drop must still count
-        // (the fallback controller; ABR: testABRStepsDownOnADropDespiteThePrerollRestart)
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq), makeABR: { _ in throw NoABR() })
-        rig.engine.setMode(.auto)
-        XCTAssertFalse(rig.engine.isABRActive)
-        for _ in 0..<1000 { rig.tick() }   // 4 s
-        XCTAssertEqual(rig.engine.autoCurrent, .hq)
-        rig.clock.t += 1.0
-        rig.deliverDue()
-        rig.engine.pump()
-        for _ in 0..<250 { rig.tick() }   // 1 s
-        XCTAssertEqual(rig.stats.dropEvents, 1)
-        XCTAssertEqual(rig.engine.autoCurrent, .sq, "the drop stepped down")
-        XCTAssertEqual(rig.engine.currentQuality, .sq)
-        _ = rig.finish()
-    }
+    // MARK: - What reaches Auto (its rules: StreamQualityTests)
 
-    // MARK: - Auto on Sony's ABR
-
-    func testAutoUsesABRForLDAC() throws {
+    /// Auto on LDAC, so many 4 ms ticks (2 s) into a healthy stream.
+    private func autoRig(ticks: Int = 500) throws -> EngineRig {
         let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        XCTAssertTrue(rig.engine.isABRActive, "LDAC's encoder: ABR, not the controller")
-        XCTAssertTrue(rig.engine.isAutoQualityActive)
-        for _ in 0..<1000 { rig.tick() }   // 4 s on a healthy link: nothing queued past due
-        XCTAssertEqual(rig.engine.overduePackets, 0)
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
-
-        rig.extra.overduePackets = 10   // the TX queue backs up: critical depth
-        for _ in 0..<25 { rig.tick() }  // one 100 ms sample
-        XCTAssertEqual(rig.engine.currentQuality, .q0, "ABR: two steps from hq at once, to 492 kbps")
-        XCTAssertEqual(rig.engine.autoCurrent, .q0)
-        XCTAssertEqual(rig.stats.quality, .q0)
-        XCTAssertEqual(rig.stats.nominalBitrateKbps, 492)
+        rig.engine.quality.setMode(.auto)
+        for _ in 0..<ticks { rig.tick() }
+        XCTAssertEqual(rig.stats.quality, .hq)
         XCTAssertTrue(rig.stats.autoQuality)
+        return rig
+    }
 
-        rig.extra.overduePackets = 0    // the queue drains: back up one step at a time (sq for the 60 s ceiling)
-        var seen: [LDACQuality] = []
-        for _ in 0..<(250 * 90) {       // 90 s
-            rig.tick()
-            if seen.last != rig.engine.currentQuality { seen.append(rig.engine.currentQuality) }
-        }
-        XCTAssertEqual(seen.last, .hq, "recovered: \(seen)")
-        XCTAssertEqual(Array(seen.suffix(3)), [.q0, .sq, .hq])
-
-        rig.engine.setMode(.manual(.sq))
-        XCTAssertFalse(rig.engine.isAutoQualityActive, "manual turns ABR off")
-        XCTAssertEqual(rig.engine.currentQuality, .sq)
+    func testOverduePacketsStepAutoDown() throws {
+        let rig = try autoRig()
+        rig.hiccup()
+        XCTAssertEqual(rig.stats.quality, .q0)
+        XCTAssertEqual(rig.stats.nominalBitrateKbps, 492, "what is being encoded")
         _ = rig.finish()
     }
 
-    func testAutoFallsBackToTheControllerWhenABRFails() throws {
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq), makeABR: { _ in throw NoABR() })
-        rig.engine.setMode(.auto)
-        XCTAssertFalse(rig.engine.isABRActive)
-        XCTAssertTrue(rig.engine.isAutoQualityActive, "the controller runs instead")
-        for _ in 0..<500 { rig.tick() }
-        rig.extra.overduePackets = 10   // the controller does not read the TX depth
-        for _ in 0..<250 { rig.tick() }
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
+    func testBackpressureStepsAutoDown() throws {
+        let rig = try autoRig()
+        rig.isJammed = true
+        for _ in 0..<6 { rig.tick() }      // 24 ms
+        rig.isJammed = false
+        for _ in 0..<19 { rig.tick() }     // caught up by the next link sample
+        XCTAssertEqual(rig.stats.backpressureTicks, 6)
+        XCTAssertEqual(rig.engine.overduePackets, 0)
+        XCTAssertEqual(rig.stats.quality, .q0)
         _ = rig.finish()
     }
 
-    func testABRStepsDownOnADropDespiteThePrerollRestart() throws {
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        for _ in 0..<1000 { rig.tick() }   // 4 s
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
+    func testAPacerDropStepsAutoDownDespiteThePrerollRestart() throws {
+        let rig = try autoRig()
         rig.clock.t += 1.0                 // the send timer stalls: the pacer drops the backlog
         rig.deliverDue()
         rig.engine.pump()
         for _ in 0..<250 { rig.tick() }    // 1 s: the pre-roll refills, sending restarts (warm-up)
         XCTAssertEqual(rig.stats.dropEvents, 1)
-        XCTAssertEqual(rig.engine.currentQuality, .q0, "the drop reads as a critical queue (+6) despite the warm-up")
-        var seen: Set<LDACQuality> = []
-        for _ in 0..<(250 * 3) {
-            rig.tick()
-            seen.insert(rig.engine.currentQuality)
-        }
-        XCTAssertEqual(seen, [.q0], "one drop costs the immediate steps only: no further step down, none up in 3 s")
+        XCTAssertEqual(rig.stats.quality, .q0)
         _ = rig.finish()
     }
 
-    func testABRRespectsDropCeiling() throws {
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
-        rig.clock.t += 1.0                 // a pacer drop while hq was playing
-        rig.deliverDue()
-        rig.engine.pump()
-        let dropAt = rig.clock.t
-        var seen: [LDACQuality] = []
-        while rig.clock.t < dropAt + 59 {  // a clean link from now on: ABR alone climbs back to hq within seconds
-            rig.tick()
-            if seen.last != rig.engine.currentQuality { seen.append(rig.engine.currentQuality) }
-        }
-        XCTAssertEqual(rig.stats.dropEvents, 1)
-        let afterDrop = Array(seen.drop { $0 == .hq })   // hq until the sample that sees the drop
-        XCTAssertEqual(afterDrop.first, .q0, "the drop's immediate steps: \(seen)")
-        XCTAssertFalse(afterDrop.contains(.hq), "held at most one step below hq for 60 s: \(seen)")
-        XCTAssertEqual(seen.last, .sq, "up to the ceiling: \(seen)")
-        while rig.clock.t < dropAt + 90 { rig.tick() }
-        XCTAssertEqual(rig.engine.currentQuality, .hq, "the ceiling is lifted after 60 s")
-        _ = rig.finish()
-    }
-
-    func testABRSeesEverySampleDuringTheWarmUp() throws {
-        // libldac wants ldac_ABR_Proc every interval: during the warm-up the depth is recorded (enabled false), so
-        // a sustained backlog that started during the warm-up acts at once when it ends.
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        for _ in 0..<(125 + 100) { rig.tick() }   // pre-roll, then 0.4 s of the 1 s warm-up
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
-        rig.extra.overduePackets = 2              // a shallow, steady queue: only ABR's 0.5 s average (> 1.5) catches it
-        for _ in 0..<175 { rig.tick() }           // to 0.1 s past the warm-up: one enabled sample
-        XCTAssertEqual(rig.engine.currentQuality, .sq,
-                       "the warm-up's samples are in ABR's history: the average applies at the first enabled sample")
-        _ = rig.finish()
-    }
-
-    /// A link stall as the XM4 shows it: overdue packets for 0.3 s (ABR steps down within it), then a clean link.
-    private func overdueBurst(_ rig: EngineRig) {
-        rig.extra.overduePackets = 10
-        for _ in 0..<75 { rig.tick() }   // three 100 ms samples
-        rig.extra.overduePackets = 0
-    }
-
-    /// Ticks until the quality is `q` (or `limit` seconds pass); the clock time it got there, nil if it did not.
-    private func ticks(_ rig: EngineRig, until q: LDACQuality, within limit: Double) -> Double? {
-        let end = rig.clock.t + limit
-        while rig.clock.t < end {
-            rig.tick()
-            if rig.engine.currentQuality == q { return rig.clock.t }
-        }
-        return nil
-    }
-
-    func testABRCeilingAfterAnOverdueBurst() throws {
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
-        let burstAt = rig.clock.t
-        overdueBurst(rig)
-        XCTAssertGreaterThanOrEqual(rig.engine.currentQuality.ladderIndex, LDACQuality.q0.ladderIndex, "the burst's steps")
-        XCTAssertEqual(rig.stats.dropEvents, 0, "no pacer drop: the ceiling comes from ABR's own step down")
-        var seen: [LDACQuality] = []
-        while rig.clock.t < burstAt + 59 {   // a clean link: Sony's cadence alone would be back at hq within ~30 s
-            rig.tick()
-            if seen.last != rig.engine.currentQuality { seen.append(rig.engine.currentQuality) }
-        }
-        XCTAssertFalse(seen.contains(.hq), "held one step below hq for 60 s: \(seen)")
-        XCTAssertEqual(seen.last, .sq, "climbs to the ceiling, the burst's later steps did not lower it: \(seen)")
-        while rig.clock.t < burstAt + 90 { rig.tick() }
-        XCTAssertEqual(rig.engine.currentQuality, .hq, "the ceiling is lifted after 60 s")
-        _ = rig.finish()
-    }
-
-    func testABRBacksOffAfterRepeatedCollapses() throws {
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
-        var holds: [Double] = []
-        for _ in 0..<3 {
-            for _ in 0..<1250 { rig.tick() }   // 5 s at hq: well within 120 s of the previous lift
-            XCTAssertEqual(rig.engine.currentQuality, .hq)
-            let burstAt = rig.clock.t
-            overdueBurst(rig)
-            guard let back = ticks(rig, until: .hq, within: 300) else { return XCTFail("no hq again after \(holds)") }
-            holds.append(back - burstAt)
-        }
-        XCTAssertEqual(holds.count, 3)
-        for (hold, expected) in zip(holds, [60.0, 120, 240]) {
-            XCTAssertGreaterThanOrEqual(hold, expected, "held for the doubled time: \(holds)")
-            XCTAssertLessThan(hold, expected + 30, "lifted after it: \(holds)")
-        }
-        // The fourth collapse at hq, minutes after the last lift: hq is retired for the session's maximum hold.
-        for _ in 0..<(250 * 130) { rig.tick() }
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
-        let burstAt = rig.clock.t
-        overdueBurst(rig)
-        let back = try XCTUnwrap(ticks(rig, until: .hq, within: 700))
-        XCTAssertGreaterThanOrEqual(back - burstAt, 600, "hq collapsed three times already: held out for 10 min")
-        XCTAssertLessThan(back - burstAt, 630)
-        _ = rig.finish()
-    }
-
-    func testABRBackoffWindowCoversMinutesBetweenCollapses() throws {
-        // The XM4 near the Mac stall at hq every few minutes (4 min apart on 2026-10-19): a collapse that far after
-        // the last lift must keep doubling the hold, not start over at 60 s.
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
-        overdueBurst(rig)                  // hold 60 s
-        XCTAssertNotNil(ticks(rig, until: .hq, within: 100))
-        for _ in 0..<(250 * 240) { rig.tick() }   // 4 min at hq after the lift
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
-        let burstAt = rig.clock.t
-        overdueBurst(rig)
-        let back = try XCTUnwrap(ticks(rig, until: .hq, within: 300))
-        XCTAssertGreaterThanOrEqual(back - burstAt, 120, "the hold doubled: the collapse is within the backoff window")
-        XCTAssertLessThan(back - burstAt, 150)
-        _ = rig.finish()
-    }
-
-    func testABRRetiresHQAfterThreeCollapsesThere() throws {
-        // Three collapses at hq in one session: the link cannot carry 990 kbps here, and ABR cannot tell while it
-        // plays garbage with an empty queue (4 min of it on 2026-10-19). From then on hq is held out for the maximum.
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
-        for _ in 0..<3 {
-            XCTAssertEqual(rig.engine.currentQuality, .hq)
-            overdueBurst(rig)
-            XCTAssertNotNil(ticks(rig, until: .hq, within: 700), "lifted again")
-            for _ in 0..<1250 { rig.tick() }   // 5 s at hq
-        }
-        for _ in 0..<(250 * 650) { rig.tick() }   // 650 s at hq: beyond any backoff window
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
-        let burstAt = rig.clock.t
-        overdueBurst(rig)
-        let back = try XCTUnwrap(ticks(rig, until: .hq, within: 700))
-        XCTAssertGreaterThanOrEqual(back - burstAt, 600, "hq is distrusted for the session, not merely backed off")
-        XCTAssertLessThan(back - burstAt, 630)
-        _ = rig.finish()
-    }
-
-    func testManualPickClearsTheHQRetirement() throws {
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
-        for _ in 0..<3 {
-            overdueBurst(rig)
-            XCTAssertNotNil(ticks(rig, until: .hq, within: 700))
-            for _ in 0..<1250 { rig.tick() }
-        }
-        rig.engine.setMode(.manual(.hq))   // the user's pick: a fresh session for Auto
-        rig.engine.setMode(.auto)
-        for _ in 0..<(250 * 5) { rig.tick() }
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
-        let burstAt = rig.clock.t
-        overdueBurst(rig)
-        let back = try XCTUnwrap(ticks(rig, until: .hq, within: 300))
-        XCTAssertGreaterThanOrEqual(back - burstAt, 60)
-        XCTAssertLessThan(back - burstAt, 90, "a fresh 60 s hold: the hq collapses were forgotten")
-        _ = rig.finish()
-    }
-
-    func testABRCeilingLowersWhenCollapsingAtTheCeiling() throws {
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
-        overdueBurst(rig)                  // ceiling sq
-        XCTAssertNotNil(ticks(rig, until: .sq, within: 50), "climbed to the ceiling")
-        overdueBurst(rig)                  // at sq, the ceiling: it lowers to q0 (and the hold doubles to 120 s)
-        let burstAt = rig.clock.t
-        var seen: [LDACQuality] = []
-        while rig.clock.t < burstAt + 100 {
-            rig.tick()
-            if seen.last != rig.engine.currentQuality { seen.append(rig.engine.currentQuality) }
-        }
-        XCTAssertFalse(seen.contains(.sq) || seen.contains(.hq), "held at most at q0: \(seen)")
-        XCTAssertEqual(seen.last, .q0, "climbs to the new ceiling: \(seen)")
-        _ = rig.finish()
-    }
-
-    func testManualPickClearsTheBackoff() throws {
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        for _ in 0..<1000 { rig.tick() }   // 4 s at hq
-        overdueBurst(rig)                  // hold 60 s
-        XCTAssertNotNil(ticks(rig, until: .hq, within: 100))
-        for _ in 0..<1250 { rig.tick() }
-        overdueBurst(rig)                  // within 120 s of the lift: hold 120 s, ceiling sq
-        for _ in 0..<(250 * 10) { rig.tick() }
-        rig.engine.setMode(.manual(.hq))   // the user's pick clears the ceiling and the backoff
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
-        rig.engine.setMode(.auto)
-        for _ in 0..<(250 * 5) { rig.tick() }
-        XCTAssertEqual(rig.engine.currentQuality, .hq, "no ceiling left to force it down")
-        let burstAt = rig.clock.t
-        overdueBurst(rig)
-        let back = try XCTUnwrap(ticks(rig, until: .hq, within: 300))
-        XCTAssertGreaterThanOrEqual(back - burstAt, 60)
-        XCTAssertLessThan(back - burstAt, 90, "a fresh 60 s hold, not 240 s")
-        _ = rig.finish()
-    }
-
-    func testABRIgnoresThePrerollBurstButNotLaterBackpressure() throws {
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.engine.setMode(.auto)
-        rig.extra.overduePackets = 10      // during the pre-roll and the burst after it: recorded, not acted on
-        for _ in 0..<(125 + 100) { rig.tick() }   // 0.5 s pre-roll, then 0.4 s of sending
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
-        rig.extra.overduePackets = 0       // the burst is over well before the warm-up ends: out of ABR's 0.5 s window
-        for _ in 0..<350 { rig.tick() }
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
-        rig.extra.backpressureTicks += 6   // six writes refused within one interval: critical
+    func testARiseInTheSinksDelayStepsAutoDown() throws {
+        let rig = try autoRig()
+        rig.engine.sinkDelayMs = 150
+        for _ in 0..<25 { rig.tick() }     // one link sample
+        XCTAssertEqual(rig.stats.quality, .hq)
+        rig.engine.sinkDelayMs = 175
         for _ in 0..<25 { rig.tick() }
-        XCTAssertEqual(rig.engine.currentQuality, .q0)
+        XCTAssertEqual(rig.stats.quality, .sq)
+        _ = rig.finish()
+    }
+
+    func testTheTransportsBacklogIsReportedAndStepsAutoDown() throws {
+        let (fd, peer) = try tcpLoopbackPair()   // unlike the rig's socketpair it has a send queue to report
+        defer { close(fd); close(peer) }
+        let clock = EngineClock()
+        let engine = StreamEngine(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq), quality: .hq,
+                                  sampleRate: 48000, now: { clock.t })
+        engine.start(fd: fd, timers: false)
+        [Float](repeating: 0, count: 4096).withUnsafeBufferPointer { engine.input.write($0) }
+        engine.pump()
+        clock.t += 0.5
+        engine.pump()                            // the pre-roll is over: all of it goes out, nothing can be overdue
+        XCTAssertEqual(engine.queuedSeconds, 0)
+        fill(fd)                                 // the peer does not read: the transport's own queue stays full
+        engine.checkLink()
+        XCTAssertGreaterThan(engine.snapshot(at: clock.t).backlogBytes, 6 * 660, "reported in manual mode too")
+        XCTAssertEqual(engine.quality.current, .hq)
+        engine.quality.setMode(.auto)
+        clock.t += 1.1                           // past the warm-up
+        engine.checkLink()
+        XCTAssertEqual(engine.quality.current, .q0)
+        XCTAssertEqual(engine.snapshot(at: clock.t).backpressureTicks, 0, "the backlog alone")
+        engine.stop()
+    }
+
+    func testAutoSitsOutThePrerollAndASecondMore() throws {
+        let rig = try autoRig(ticks: 300)        // 1.2 s: more than a second since Auto was switched on
+        rig.hiccup()                             // counts at 2 s: testOverduePacketsStepAutoDown
+        XCTAssertEqual(rig.stats.quality, .hq)
+        _ = rig.finish()
+    }
+
+    func testAutoHoldsItsQualityWhileNothingIsSent() throws {
+        let rig = try autoRig()
+        rig.hiccup()
+        XCTAssertEqual(rig.stats.quality, .q0)
+        rig.engine.setPaused(true)                  // suspended: what is queued falls further and further behind
+        for _ in 0..<1250 { rig.tick() }            // 5 s
+        XCTAssertEqual(rig.stats.quality, .q0)
+        rig.engine.setPaused(false)                 // resumed, but the source is silent: nothing queues up either
+        for _ in 0..<50 {
+            rig.clock.t += 0.1
+            rig.engine.checkLink()
+        }
+        XCTAssertEqual(rig.stats.quality, .q0)
+        _ = rig.finish()
+    }
+
+    func testTheSinksDelayStartsOverOnlyWhenTheStreamIsRenegotiated() throws {
+        for (renegotiated, expected) in [(true, LDACQuality.hq), (false, .sq)] {
+            let rig = try autoRig()
+            for delay in [150, 165] {
+                rig.engine.sinkDelayMs = delay
+                for _ in 0..<25 { rig.tick() }      // one link sample
+            }
+            rig.engine.switchEncoder(try LDACEncoder(sampleRate: .hz48000, quality: .hq), sampleRate: 48000,
+                                     renegotiated: renegotiated)
+            rig.engine.setPaused(false)
+            for _ in 0..<500 { rig.tick() }
+            rig.engine.sinkDelayMs = 175            // 25 ms over the old stream's lowest
+            for _ in 0..<25 { rig.tick() }
+            XCTAssertEqual(rig.stats.quality, expected, "renegotiated: \(renegotiated)")
+            _ = rig.finish()
+        }
+    }
+
+    func testAutoStartsOverAfterAPause() throws {
+        let rig = try autoRig()
+        for _ in 0..<3 { rig.hiccup() }
+        XCTAssertEqual(rig.stats.quality, .mq)   // so many steps down in a row: ABR waits 8 s before a step up
+        rig.engine.setPaused(true)
+        rig.engine.setPaused(false)
+        for _ in 0..<(250 * 5) { rig.tick() }    // 5 s
+        XCTAssertEqual(rig.stats.quality, .q1, "3 s after a pause, as at the start")
         _ = rig.finish()
     }
 
@@ -1036,7 +833,7 @@ final class StreamerTests: XCTestCase {
     func testVirtualQueueDepthMapping() {
         var m = ABRQueueDepth()
         func sample(overdue: Int = 0, backlog: Int = 0, ticks: Int = 0, drops: Int = 0, delay: Int = 0) -> LinkSample {
-            LinkSample(backlogBytes: backlog, writeErrors: 0, backpressureTicks: ticks, dropEvents: drops,
+            LinkSample(backlogBytes: backlog, backpressureTicks: ticks, dropEvents: drops,
                        overduePackets: overdue, sinkDelayMs: delay, at: 0)
         }
         XCTAssertEqual(m.depth(for: sample(ticks: 40, drops: 2, delay: 150)), 0, "first sample: a baseline")
@@ -1063,7 +860,7 @@ final class StreamerTests: XCTestCase {
         let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
         let cycle: [LDACQuality] = [.hq, .sq, .mq]   // 990 → 660 → 330 → 990 → …
         for i in 0..<1000 {   // 4 s; a switch every 10 ticks (≈ 15 blocks)
-            if i % 10 == 0 { rig.engine.setQuality(cycle[(i / 10) % cycle.count]) }
+            if i % 10 == 0 { rig.engine.quality.setMode(.manual(cycle[(i / 10) % cycle.count])) }
             rig.tick()
         }
         let packets = rig.finish()
@@ -1283,15 +1080,6 @@ private final class PacketReader: @unchecked Sendable {
     }
 }
 
-/// Link evidence a test injects into `EngineRig`'s samples.
-private final class LinkExtra: @unchecked Sendable {
-    var overduePackets = 0
-    var backpressureTicks = 0
-    var sinkDelayMs: Int?
-}
-
-private struct NoABR: Error {}
-
 private final class EngineClock: @unchecked Sendable {
     var t = 100.0
 }
@@ -1305,32 +1093,29 @@ private final class EngineRig {
     let engine: StreamEngine
     private let reader: PacketReader
     private let fd: Int32
+    private let peer: Int32
     private let start: Double
     private var delivered = 0
 
-    /// Added to what the engine reports in the default link sampler's samples.
-    let extra = LinkExtra()
+    /// The transport refuses every write (ENOBUFS) while set.
+    var isJammed = false { didSet { setReceiveBuffer(isJammed ? 1 : 4 << 20) } }
 
-    init(encoder: any AudioCodec, linkSampler: LinkSamplerFactory? = nil, makeABR: ABRFactory? = nil) throws {
+    init(encoder: any AudioCodec) throws {
         var sv: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &sv) == 0 else { throw POSIXError(.EIO) }
-        var size: Int32 = 4 << 20
-        setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
         fd = sv[0]
-        reader = PacketReader(fd: sv[1])
-        let clock = clock, extra = extra
+        peer = sv[1]
+        reader = PacketReader(fd: peer)
+        let clock = clock
         start = clock.t
-        engine = StreamEngine(encoder: encoder, quality: .hq, sampleRate: 48000,
-                              makeLinkSampler: linkSampler ?? { _ in { c in
-                                  LinkSample(backlogBytes: 0, writeErrors: c.writeErrors,
-                                             backpressureTicks: c.backpressureTicks + extra.backpressureTicks,
-                                             queuedSeconds: c.queuedSeconds, dropEvents: c.dropEvents,
-                                             overduePackets: c.overduePackets + extra.overduePackets,
-                                             sinkDelayMs: extra.sinkDelayMs ?? c.sinkDelayMs, at: clock.t)
-                              } },
-                              makeABR: makeABR,
-                              now: { clock.t })
+        engine = StreamEngine(encoder: encoder, quality: .hq, sampleRate: 48000, now: { clock.t })
+        setReceiveBuffer(4 << 20)
         engine.start(fd: fd, timers: false)
+    }
+
+    private func setReceiveBuffer(_ bytes: Int32) {
+        var size = bytes
+        setsockopt(peer, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
     }
 
     var stats: StreamStats { engine.snapshot(at: clock.t) }
@@ -1359,6 +1144,14 @@ private final class EngineRig {
     }
 
     private var ticks = 0
+
+    /// The send timer is 100 ms late: the link is sampled while some 17 packets are overdue, then they go out.
+    func hiccup() {
+        clock.t += 0.1
+        engine.checkLink()
+        deliverDue()
+        engine.pump()
+    }
 
     func finish() -> [[UInt8]] {
         engine.stop()
@@ -1465,20 +1258,17 @@ private final class BrokenSource: PCMSource {
 }
 
 /// Records the loudest sample it was given; never produces a packet.
-private final class SpyEncoder: AudioCodec, QualityAdjustable, @unchecked Sendable {
+private final class SpyEncoder: AudioCodec, @unchecked Sendable {
     let kind = CodecKind.ldac
     let samplesPerFrame = 128
     let nominalBitrateKbps = 990
     func flush() throws -> EncodedPacket? { nil }
-    private(set) var quality = LDACQuality.hq
     private let lock = NSLock()
     private var blockCount = 0
     private var maxSample: Float = 0
 
     var blocks: Int { lock.withLock { blockCount } }
     var peak: Float { lock.withLock { maxSample } }
-
-    func setQuality(_ q: LDACQuality) throws { quality = q }
 
     func encode(_ pcm: UnsafeBufferPointer<Float>) throws -> LDACPacket? {
         lock.withLock {

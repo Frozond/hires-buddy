@@ -54,7 +54,7 @@ or for the one chosen with `--stream N` (1-based).
 |---|---|
 | bluetoothd A2DP retries during our stream | Count of `AVDTP_Connect(` by bluetoothd between our stream start and end. macOS tries to take the headphones back; the headphones reject (`DISCOVER - REJECT`, `STATUS 559`). Each can cause a short dropout. |
 | stream start to first retry | Seconds from our first "streaming" line to the first retry. A stable value (10-20 s) points at a bluetoothd timer, not at radio conditions. |
-| auto step-downs / step-ups | Number of Auto quality changes (hq to sq is a step-down). Many step-downs with `drops`/`write errors` in the line mean the link, not the encoder, is the limit; `queued` close to zero with `backpressure` high means our queue drained. |
+| auto step-downs / step-ups | Number of Auto quality changes (hq to sq is a step-down). Many step-downs with `overdue`/`drops` in the line mean the link, not the encoder, is the limit. Captures from older builds may carry their own controller's lines (`auto quality:` without `(ABR)`); they count too. |
 | other-device audio during the stream | A2DP delay report or SCO/HFP event from a different address while we stream. Flagged `!!`: another device's audio can compete for the radio, and SCO on the headphones ends A2DP. |
 
 `SNR` and `Retransmission Rx` lines (printed by bluetoothd at disconnect) are in the timeline: high
