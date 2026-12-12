@@ -34,14 +34,13 @@ public struct LinkSample: Sendable, Equatable {
     }
 }
 
-/// Samples the transport for `AutoQualityController` / Sony's ABR (`ABRQueueDepth`): called on the stream queue every 100 ms; not thread-safe.
+/// Samples the transport for Sony's ABR (`ABRQueueDepth`): called on the stream queue every 100 ms; not thread-safe.
 ///
 /// Caveat: the backlog is `getsockopt(fd, SOL_SOCKET, SO_NWRITE)`, which macOS only fills for sockets with a real
 /// send queue. A unix-domain socket always reports 0 (writes go straight into the peer's receive buffer), and TCP
 /// loopback only briefly. The production transport fd (an L2CAP socket handed over from bluetoothd) may well read
-/// 0 too — it is exposed in `StreamStats.backlogBytes` so the hardware check can settle it — which is why the
-/// controller also decides on backpressure ticks, write errors and the sender's queue. A failing getsockopt reads
-/// as 0.
+/// 0 too — it is exposed in `StreamStats.backlogBytes` so the hardware check can settle it — which is why
+/// `ABRQueueDepth` also counts overdue packets, backpressure ticks and pacer drops. A failing getsockopt reads as 0.
 public final class LinkBacklogMonitor {
     private let fd: Int32
     private let now: () -> TimeInterval

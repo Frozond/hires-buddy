@@ -331,7 +331,7 @@ final class StreamerTests: XCTestCase {
         streamer.reconfigure(sampleRate: .hz96000)
         guard let q = streamer.engineQualities else { return XCTFail("no engine") }
         XCTAssertEqual(q.auto, .sq)
-        XCTAssertEqual(q.encoder, q.auto, "the installed encoder follows the controller")
+        XCTAssertEqual(q.encoder, q.auto, "the installed encoder follows Auto")
         streamer.stop()
         _ = h.reader.finish()
     }
@@ -358,10 +358,9 @@ final class StreamerTests: XCTestCase {
     func testAutoModeStepsDownOnACongestedLink() throws {
         let h = try Harness()
         nonisolated(unsafe) var startQuality: LDACQuality?
-        // the fallback controller (ABR could not be set up); ABR on a congested link: testAutoUsesABRForLDAC
         let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .sq,
                                 makeCodec: { _, rate, q, _ in startQuality = q; return try LDACEncoder(sampleRate: rate, quality: q) },
-                                makeLinkSampler: Self.congestedLink(backlog: 20_000), makeABR: { _ in throw NoABR() })
+                                makeLinkSampler: Self.congestedLink(backlog: 20_000))
         streamer.qualityMode = .auto
         var reports: [StreamStats] = []
         streamer.onStats = { reports.append($0) }
@@ -370,11 +369,9 @@ final class StreamerTests: XCTestCase {
         streamer.stop()
         _ = h.reader.finish()
         XCTAssertEqual(startQuality, .hq, "auto starts at the top")
-        XCTAssertEqual(reports.first?.quality, .hq, "1 s warm-up after the first send, then 3 congested samples")
-        XCTAssertEqual(reports.last?.quality, .sq)
-        XCTAssertFalse(reports.contains { $0.quality == .mq }, "the next step waits out the 5 s hold")
+        XCTAssertEqual(reports.first?.quality, .hq, "the pre-roll and 1 s of warm-up first")
+        XCTAssertEqual(reports.last?.quality, .mq, "then every sample reads a deep queue: down to the bottom")
         XCTAssertEqual(reports.last?.autoQuality, true)
-        XCTAssertFalse(streamer.isABRActive, "the controller runs instead")
         XCTAssertEqual(reports.last?.backlogBytes, 20_000)
         XCTAssertEqual(streamer.backlogBytes, 20_000)
         XCTAssertEqual(streamer.qualityMode, .auto)
@@ -689,30 +686,12 @@ final class StreamerTests: XCTestCase {
         }
     }
 
-    func testAutoStepsDownOnADropDespiteThePrerollRestart() throws {
-        // the re-armed pre-roll restarts Auto's runs before the next link sample: the drop must still count
-        // (the fallback controller; ABR: testABRStepsDownOnADropDespiteThePrerollRestart)
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq), makeABR: { _ in throw NoABR() })
-        rig.engine.setMode(.auto)
-        XCTAssertFalse(rig.engine.isABRActive)
-        for _ in 0..<1000 { rig.tick() }   // 4 s
-        XCTAssertEqual(rig.engine.autoCurrent, .hq)
-        rig.clock.t += 1.0
-        rig.deliverDue()
-        rig.engine.pump()
-        for _ in 0..<250 { rig.tick() }   // 1 s
-        XCTAssertEqual(rig.stats.dropEvents, 1)
-        XCTAssertEqual(rig.engine.autoCurrent, .sq, "the drop stepped down")
-        XCTAssertEqual(rig.engine.currentQuality, .sq)
-        _ = rig.finish()
-    }
-
     // MARK: - Auto on Sony's ABR
 
     func testAutoUsesABRForLDAC() throws {
         let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq))
         rig.engine.setMode(.auto)
-        XCTAssertTrue(rig.engine.isABRActive, "LDAC's encoder: ABR, not the controller")
+        XCTAssertTrue(rig.engine.isABRActive, "LDAC's encoder: ABR")
         XCTAssertTrue(rig.engine.isAutoQualityActive)
         for _ in 0..<1000 { rig.tick() }   // 4 s on a healthy link: nothing queued past due
         XCTAssertEqual(rig.engine.overduePackets, 0)
@@ -741,15 +720,18 @@ final class StreamerTests: XCTestCase {
         _ = rig.finish()
     }
 
-    func testAutoFallsBackToTheControllerWhenABRFails() throws {
-        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq), makeABR: { _ in throw NoABR() })
+    func testAutoHoldsTheQualityWhenABRFails() throws {
+        let rig = try EngineRig(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .sq), makeABR: { _ in throw NoABR() })
         rig.engine.setMode(.auto)
-        XCTAssertFalse(rig.engine.isABRActive)
-        XCTAssertTrue(rig.engine.isAutoQualityActive, "the controller runs instead")
-        for _ in 0..<500 { rig.tick() }
-        rig.extra.overduePackets = 10   // the controller does not read the TX depth
-        for _ in 0..<250 { rig.tick() }
-        XCTAssertEqual(rig.engine.currentQuality, .hq)
+        XCTAssertFalse(rig.engine.isAutoQualityActive, "nothing decides the quality")
+        for _ in 0..<1000 { rig.tick() }   // 4 s
+        rig.clock.t += 1.0                 // a pacer drop: Auto would step down
+        rig.deliverDue()
+        rig.engine.pump()
+        for _ in 0..<500 { rig.tick() }    // 2 s
+        XCTAssertEqual(rig.stats.dropEvents, 1)
+        XCTAssertEqual(rig.engine.currentQuality, .sq, "held")
+        XCTAssertFalse(rig.stats.autoQuality)
         _ = rig.finish()
     }
 

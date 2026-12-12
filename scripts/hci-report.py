@@ -30,7 +30,7 @@ class Event:
 def classify(sub, cat, msg):
     """Return a kind string or None."""
     if sub == "HiResBuddy":
-        # "auto quality: hq → sq …" (the fallback controller) and "auto quality (ABR): sq → q0 …" (Sony's ABR,
+        # "auto quality: hq → sq …" (older builds' own controller) and "auto quality (ABR): sq → q0 …" (Sony's ABR,
         # whose ladder adds q0 = 492 and q1 = 396 kbps between sq and mq)
         if re.search(r"auto quality(?: \(ABR\))?:", msg):
             m = re.search(r"auto quality(?: \(ABR\))?:\s*(\w+)\s*(?:→|->)\s*(\w+)", msg)
