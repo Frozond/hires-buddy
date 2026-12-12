@@ -84,14 +84,6 @@ public protocol AudioCodec: AnyObject {
     func flush() throws -> EncodedPacket?
 }
 
-/// A codec whose quality can be switched mid-stream (LDAC: 990/660/330, and Auto on top of it).
-public protocol QualityAdjustable: AnyObject {
-    var quality: LDACQuality { get }
-    func setQuality(_ quality: LDACQuality) throws
-}
-
-extension LDACEncoder: QualityAdjustable {}
-
 extension LDACEncoder: AudioCodec {
     public var kind: CodecKind { .ldac }
     public var nominalBitrateKbps: Int { Self.nominalBitrate(quality: quality, sampleRate: sampleRate) }

@@ -354,9 +354,8 @@ private final class QualityRig {
         var played: [LDACQuality] = []
         for _ in 0..<Int((seconds * 10).rounded()) {
             clock.tenths += 1
-            quality.judge(LinkSample(backlogBytes: 0, writeErrors: 0, backpressureTicks: backpressureTicks,
-                                     dropEvents: dropEvents, overduePackets: overduePackets, sinkDelayMs: sinkDelayMs,
-                                     at: clock.now))
+            quality.judge(LinkSample(backpressureTicks: backpressureTicks, dropEvents: dropEvents,
+                                     overduePackets: overduePackets, sinkDelayMs: sinkDelayMs, at: clock.now))
             if played.last != quality.current { played.append(quality.current) }
         }
         return played

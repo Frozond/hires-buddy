@@ -45,7 +45,6 @@ final class StreamQuality {
 
     private let log = Logger(subsystem: "HiResBuddy", category: "stream")
     private let now: () -> Double
-    private let makeABR: ABRFactory
     private var encoder: any AudioCodec
     private var mode: QualityMode
     /// The last quality set, by hand or by Auto: what `current` says while the encoder has none of its own.
@@ -59,10 +58,9 @@ final class StreamQuality {
 
     /// Starts at the encoder's quality, as a manual pick; `quality` stands in when the codec has none. `now` is the
     /// clock the samples' `at` is taken from.
-    init(encoder: any AudioCodec, quality: LDACQuality, makeABR: ABRFactory? = nil, now: @escaping () -> Double) {
+    init(encoder: any AudioCodec, quality: LDACQuality, now: @escaping () -> Double) {
         self.encoder = encoder
         self.now = now
-        self.makeABR = makeABR ?? { try LDACABR(encoder: $0, intervalMs: StreamQuality.sampleIntervalMs) }
         stored = (encoder as? LDACEncoder)?.quality ?? quality
         mode = .manual(stored)
     }
@@ -170,15 +168,10 @@ final class StreamQuality {
         log.notice("auto quality (ABR): \(what, privacy: .public) at \(String(describing: quality), privacy: .public): at most \(String(describing: ceiling), privacy: .public) for \(Int(self.collapses.hold)) s\(why, privacy: .public)")
     }
 
-    /// Test seam: Auto steps down one level (a dangerous-trend depth: 5 packets, growing).
-    func forceStepDown() {
-        if let next = abr?.process(txQueueDepth: 5, enabled: true) { stored = next }
-    }
-
     private func startABR() {
         guard abr == nil, let ldac = encoder as? LDACEncoder else { return }
         do {
-            abr = try makeABR(ldac)
+            abr = try LDACABR(encoder: ldac, intervalMs: Self.sampleIntervalMs)
         } catch {
             log.error("LDAC ABR unavailable (\(String(describing: error), privacy: .public)): Auto holds \(String(describing: ldac.quality), privacy: .public)")
             return
@@ -195,7 +188,7 @@ final class StreamQuality {
     }
 }
 
-extension LDACQuality {
+private extension LDACQuality {
     /// Position on libldac's ladder, best first: hq 0, sq 1, q0 2, q1 3, mq 4.
     var ladderIndex: Int { Self.allCases.firstIndex(of: self) ?? 0 }
     /// One step towards connection on the ladder (mq stays mq).
