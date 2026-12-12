@@ -1,7 +1,6 @@
 import BTStream
 import CoreAudio
 import Foundation
-import IOBluetooth
 import XCTest
 @testable import HiResBuddyCore
 import LDACEncoder
@@ -68,6 +67,19 @@ final class SessionControllerTests: XCTestCase {
         h.recorder.sessions[0].move(to: .streaming)
         XCTAssertEqual(h.controller.phase, .streaming)
         XCTAssertTrue(h.capture.started, "capture starts once the session streams")
+    }
+
+    func testRejectedAddressFailsWithoutTouchingTheOutput() {
+        let h = Harness()
+        h.recorder.rejectsAddress = true
+        var outputs: [AudioDeviceID] = []
+        h.directory.startWatching(defaultOutputChanged: { [directory = h.directory] in outputs.append(directory.defaultOutput) },
+                                  devicesChanged: {})
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        XCTAssertEqual(h.controller.phase, .error("Неверный адрес \(xm4.id)"))
+        XCTAssertEqual(outputs, [], "the output was never switched, not even for a moment")
+        XCTAssertNil(h.controller.streamer)
     }
 
     func testDisableRestoresOutputAndSystemAudio() async {
@@ -1068,10 +1080,11 @@ private final class Harness {
         SessionController(
             defaults: defaults,
             listPaired: { [weak self] in self?.paired ?? [] },
-            makeSession: { [directory, recorder] device in
-                recorder.addresses.append(device.addressString.lowercased().replacingOccurrences(of: ":", with: "-"))
-                directory.devices.removeAll { $0.uid == xm4Output.uid }   // takeover: the headphones' output goes
+            makeSession: { [directory, recorder] address in
+                recorder.addresses.append(address)
+                guard !recorder.rejectsAddress else { return nil }
                 let s = FakeSession()
+                s.onStart = { directory.devices.removeAll { $0.uid == xm4Output.uid } }   // takeover: the headphones' output goes
                 recorder.sessions.append(s)
                 return s
             },
@@ -1101,6 +1114,8 @@ extension Harness {
 private final class SessionRecorder {
     var sessions: [FakeSession] = []
     var addresses: [String] = []
+    /// As IOBluetoothDevice for a malformed address: there is no device to make a session on.
+    var rejectsAddress = false
 }
 
 /// Answers isConnected from a script; the last value repeats.
@@ -1200,6 +1215,7 @@ private final class FakeSession: HBAVDTPSession {
     private var fakeState = HBSessionState.idle
     private(set) var startedBit: UInt8 = 0
     private(set) var stopCalled = false
+    var onStart: (() -> Void)?
     var rates: UInt8 = 0
     var sinkCount = 0
     /// As after a takeover (connected headphones) unless a test says otherwise.
@@ -1251,6 +1267,7 @@ private final class FakeSession: HBAVDTPSession {
     }
 
     override func start(withCodec codec: HBCodecConfig, sampleRateBit sfBit: UInt8) {
+        onStart?()
         startedCodec = codec
         startedBit = sfBit
         negotiatedBit = sfBit
