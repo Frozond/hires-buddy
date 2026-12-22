@@ -177,19 +177,8 @@ awaits its first hardware check — reports welcome.
 
 ## Layout
 
-- `Sources/HiResBuddy/` — the menu bar app (SwiftUI `MenuBarExtra`); `Sources/HiResBuddyCore/` — session
-  controller, streamer, capture, device switching, headphone discovery; `Sources/BTStream/` — AVDTP
-  session and L2CAP (Objective-C); `Sources/hiresbuddy-transport/` — the transport-channel helper;
-  `Sources/LDACEncoder/` — Swift wrapper over libldac; `Sources/AptXEncoder/` — aptX HD encoder;
-  `Sources/hiresbuddy-cli/` — the CLI.
-- `driver/` — the "HiRes Buddy" virtual audio device (BlackHole fork) build/install scripts.
-- `scripts/bundle.sh` — assembles `build/HiResBuddy.app`; `scripts/hci-capture.sh`, `scripts/hci-report.py` — measurement tooling (tests: `scripts/test-tools.sh`).
-- `player/`, `spike/` — the original prototype and probes.
-- `third_party/libldac/` — Sony's LDAC encoder from AOSP, Apache 2.0, vendored unchanged.
-- `third_party/ffmpeg-aptx/` — FFmpeg's aptX / aptX HD encoder (`aptx.c`, `aptx.h`, `aptxenc.c`), LGPL-2.1+,
-  vendored unchanged; `Sources/CAptX/` builds it against a small libavcodec stand-in, `Sources/AptXEncoder/`
-  wraps it in Swift.
-- `docs/superpowers/specs/` — design.
+[ARCHITECTURE.md](ARCHITECTURE.md) shows what lives where and how the sound flows. [GLOSSARY.md](GLOSSARY.md)
+defines the words used for Auto's quality rules.
 
 ## License
 
