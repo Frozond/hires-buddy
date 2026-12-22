@@ -24,6 +24,9 @@ scripts/bundle.sh               # swift build -c release → build/HiResBuddy.ap
 open build/HiResBuddy.app
 ```
 
+Or double-click `launch.command` in Finder. It builds the app, quits the copy that is already running and starts
+the new one; it builds the driver too when this Mac has none installed.
+
 The driver can be installed from the app ("Установить драйвер…", asks for the administrator
 password) or by hand: `sudo driver/install.sh` (root cannot read `~/Downloads`/`~/Desktop`/`~/Documents`
 — if the checkout is there, copy `driver/install.sh` and `driver/build/` to `/tmp` first).
