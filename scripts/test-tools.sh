@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests for the measurement tooling (no Swift involved).
+# Tests for the measurement tooling and check-doc-paths.py (no Swift involved).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bash -n scripts/hci-capture.sh scripts/fuzz.sh scripts/test-sanitized.sh
