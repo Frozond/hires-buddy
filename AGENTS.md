@@ -9,9 +9,10 @@ A macOS menu bar app that streams the Mac's sound to Bluetooth headphones over L
 
 - Build: `swift build -c release`
 - Test: `swift test --skip testSwitchToCurrentAndRestoreIsNoop --skip testCaptureDeliversSilenceWhenNothingPlays --skip testPairedA2DPDevicesDoesNotThrow`. Those three use the Mac's real audio and Bluetooth, and macOS ends the whole run if Bluetooth permission is missing.
-- Test the capture and report scripts: `scripts/test-tools.sh`
+- Test the scripts: `scripts/test-tools.sh`
 - Make the app: `driver/build.sh`, then `scripts/bundle.sh`, which writes `build/HiResBuddy.app`. Only the driver needs the BlackHole submodule, and `driver/build.sh` fetches it.
 - After changing code that reads bytes from the headphones: `scripts/test-sanitized.sh` and `scripts/fuzz.sh`
+- After moving or renaming files: `scripts/check-doc-paths.py`. It fails if this file or `ARCHITECTURE.md` still names an old path. CI runs it too.
 
 ## Things to know first
 

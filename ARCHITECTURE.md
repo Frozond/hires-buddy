@@ -40,8 +40,8 @@ Every 100 ms `Streamer` takes a `LinkSample`. On Auto, `StreamQuality` judges it
 - `Sources/`: the modules above, plus `Sources/LDACEncoder/` and `Sources/AptXEncoder/` (Swift wrappers) over `Sources/CLDAC/` and `Sources/CAptX/` (which compile the C encoders)
 - `Tests/`: one folder for each tested module, `Tests/fake-transport/` (stands in for the helper), `Tests/Fuzz/` and `Tests/Fixtures/`
 - `driver/`: builds, installs and removes the output device, which is the BlackHole submodule under another name
-- `scripts/`: makes the app, captures and reports Bluetooth logs, runs the sanitizers and fuzzing
+- `scripts/`: makes the app, captures and reports Bluetooth logs, runs the sanitizers and fuzzing, checks the paths named here
 - `third_party/`: Sony's LDAC encoder and FFmpeg's aptX encoder
 - `player/` and `spike/`: the first prototype. The build doesn't use them.
 - `docs/measurements/`: how to capture a Bluetooth log, and what is still to check on real headphones
-- `docs/superpowers/`: the original design (`specs/`) and finished plans (`plans/archive/`), in Russian
+- `docs/superpowers/specs/` and `docs/superpowers/plans/archive/`: the original design and the finished plans, in Russian
