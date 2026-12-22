@@ -8,7 +8,7 @@ struct PanelView: View {
     @ObservedObject var controller: SessionController
 
     private var isOn: Bool { controller.phase == .connecting || controller.phase == .streaming }
-    /// Stopping, or waiting for the headphones to reconnect to macOS: nothing but «Выход» may be touched.
+    /// Stopping, or waiting for the headphones to reconnect to macOS: nothing but "Quit" may be touched.
     private var isBusy: Bool { controller.phase == .stopping || controller.isReturningHeadphones }
 
     var body: some View {
@@ -26,10 +26,10 @@ struct PanelView: View {
             Divider()
             headphonePicker
             HStack {
-                Button("Обновить список") { controller.refreshHeadphones() }
+                Button("Refresh List") { controller.refreshHeadphones() }
                     .disabled(isBusy || isOn)
                 Spacer()
-                Button("Выход") { controller.quit() }   // never disabled: a second press stops any wait
+                Button("Quit") { controller.quit() }   // never disabled: a second press stops any wait
             }
         }
         .padding(14)
@@ -42,7 +42,7 @@ struct PanelView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(controller.selected?.name ?? "Наушники не выбраны").font(.headline)
+            Text(controller.selected?.name ?? "No headphones selected").font(.headline)
             // A failure's text stays the main line; the return to macOS is only a small note under it.
             Text(controller.statusLine).font(.subheadline).foregroundStyle(statusColor)
             if let note = controller.statusNote {
@@ -62,24 +62,24 @@ struct PanelView: View {
     /// The default output left HiRes Buddy during the stream: the music plays on `device`, not the headphones.
     private func divertedNotice(_ device: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Вывод переключён на \(device)").font(.caption).foregroundStyle(.orange)
+            Text("Output switched to \(device)").font(.caption).foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
-            Button("Вернуть в Hi-Res") { controller.reapplyOutput() }
+            Button("Switch Back to Hi-Res") { controller.reapplyOutput() }
         }
     }
 
     @ViewBuilder private var hint: some View {
         if !controller.driverInstalled {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Установите драйвер").font(.caption).foregroundStyle(.secondary)
-                Button(controller.isInstallingDriver ? "Устанавливаю…" : "Установить драйвер…") { controller.installDriver() }
+                Text("Install the driver").font(.caption).foregroundStyle(.secondary)
+                Button(controller.isInstallingDriver ? "Installing…" : "Install Driver…") { controller.installDriver() }
                     .disabled(controller.isInstallingDriver)
                 if let error = controller.driverInstallError {
                     Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                 }
             }
         } else {
-            Text("Подключите наушники с LDAC или aptX HD").font(.caption).foregroundStyle(.secondary)
+            Text("Connect headphones that support LDAC or aptX HD").font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -87,18 +87,18 @@ struct PanelView: View {
     @ViewBuilder private func codecHint(_ h: Headphones) -> some View {
         let known = controller.knownCodecs(h.id)
         if known?.isEmpty == true || (known == nil && h.ldacSampleRates == 0) {
-            Text("Наушники не поддерживают Hi-Res кодеки (повторить попытку?)").font(.caption).foregroundStyle(.secondary)
+            Text("The headphones don't support Hi-Res codecs (try again?)").font(.caption).foregroundStyle(.secondary)
         } else if known == nil && h.ldacSampleRates == nil {
-            Text("Кодек определится при первом включении").font(.caption).foregroundStyle(.secondary)
+            Text("The codec is detected the first time you turn this on").font(.caption).foregroundStyle(.secondary)
         } else if let known, known.count == 1 {
-            Text("Кодек: \(known[0].displayName)").font(.caption).foregroundStyle(.secondary)
+            Text("Codec: \(known[0].displayName)").font(.caption).foregroundStyle(.secondary)
         }
     }
 
-    /// «LDAC | aptX HD»: only for headphones that offer both. While streaming, a switch renegotiates the stream on the
+    /// "LDAC | aptX HD": only for headphones that offer both. While streaming, a switch renegotiates the stream on the
     /// same link (the headphones stay with HiRes Buddy).
     private var codecPicker: some View {
-        Picker("Кодек", selection: Binding(get: { controller.codec }, set: { controller.codec = $0 })) {
+        Picker("Codec", selection: Binding(get: { controller.codec }, set: { controller.codec = $0 })) {
             ForEach(controller.availableCodecs, id: \.self) { kind in
                 Text(kind.displayName).tag(kind)
             }
@@ -113,7 +113,7 @@ struct PanelView: View {
         controller.stats.flatMap { LDACSampleRate(rawValue: $0.sampleRate) } ?? .hz48000
     }
 
-    /// «990 | 660 | 330 | Авто» (at the stream's rate): the chosen segment is filled; under Авто the bitrate being
+    /// "990 | 660 | 330 | Auto" (at the stream's rate): the chosen segment is filled; under Auto the bitrate being
     /// streamed is outlined.
     private var qualityPicker: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -125,7 +125,7 @@ struct PanelView: View {
                         controller.qualityMode = .manual(q)
                     }
                 }
-                qualitySegment("Авто", selected: controller.qualityMode == .auto, live: false) {
+                qualitySegment("Auto", selected: controller.qualityMode == .auto, live: false) {
                     controller.qualityMode = .auto
                 }
             }
@@ -137,9 +137,9 @@ struct PanelView: View {
     }
 
     private var qualityCaption: String {
-        guard controller.qualityMode == .auto else { return "Битрейт, kbps · меняется на лету" }
-        guard let q = controller.stats?.quality else { return "Авто: битрейт по состоянию радиоканала" }
-        return "Авто: сейчас \(LDACEncoder.nominalBitrate(quality: q, sampleRate: streamRate)) kbps"
+        guard controller.qualityMode == .auto else { return "Bitrate, kbps · can be changed while playing" }
+        guard let q = controller.stats?.quality else { return "Auto: the bitrate follows the radio link" }
+        return "Auto: now \(LDACEncoder.nominalBitrate(quality: q, sampleRate: streamRate)) kbps"
     }
 
     private func qualitySegment(_ title: String, selected: Bool, live: Bool,
@@ -170,10 +170,10 @@ struct PanelView: View {
             Text("\(s.codecName) · \(Self.khz(s.sampleRate)) kHz · \(kbps) kbps").font(.callout.monospacedDigit())
             Group {
                 // lost audio only: what was drained while the headphones had paused the stream is not counted
-                Text("Пакеты: \(s.packets)   Провалы: \(s.dropEvents)   Выброшено: \(String(format: "%.1f", s.lostSeconds)) с")
-                Text("Аптайм: \(Self.uptime(s.uptime))   Буфер: \(String(format: "%.2f", s.bufferSeconds)) с")
+                Text("Packets: \(s.packets)   Drops: \(s.dropEvents)   Lost: \(String(format: "%.1f", s.lostSeconds)) s")
+                Text("Uptime: \(Self.uptime(s.uptime))   Buffer: \(String(format: "%.2f", s.bufferSeconds)) s")
                 if s.sinkDelayReporting {
-                    Text("Задержка наушников: " + (s.sinkDelayMs > 0 ? "\(s.sinkDelayMs) мс" : "—"))
+                    Text("Headphone delay: " + (s.sinkDelayMs > 0 ? "\(s.sinkDelayMs) ms" : "—"))
                 }
             }
             .font(.caption.monospacedDigit())
@@ -182,10 +182,10 @@ struct PanelView: View {
     }
 
     private var headphonePicker: some View {
-        Picker("Наушники", selection: Binding(
+        Picker("Headphones", selection: Binding(
             get: { controller.selected?.id },
             set: { id in if let h = controller.headphones.first(where: { $0.id == id }) { controller.selectHeadphones(h) } })) {
-            if controller.headphones.isEmpty { Text("Нет сопряжённых наушников").tag(String?.none) }
+            if controller.headphones.isEmpty { Text("No paired headphones").tag(String?.none) }
             ForEach(controller.headphones) { h in
                 Text(label(h)).tag(String?.some(h.id))
             }
@@ -194,13 +194,13 @@ struct PanelView: View {
     }
 
     private func label(_ h: Headphones) -> String {
-        guard h.isConnected else { return "\(h.name) — не подключены" }
+        guard h.isConnected else { return "\(h.name) — not connected" }
         if let known = controller.knownCodecs(h.id) {
-            return known.isEmpty ? "\(h.name) — без Hi-Res" : "\(h.name) — " + known.map(\.displayName).joined(separator: ", ")
+            return known.isEmpty ? "\(h.name) — no Hi-Res" : "\(h.name) — " + known.map(\.displayName).joined(separator: ", ")
         }
         switch h.ldacSampleRates {
-        case 0?: return "\(h.name) — без LDAC"
-        case nil: return "\(h.name) — LDAC не проверено"
+        case 0?: return "\(h.name) — no LDAC"
+        case nil: return "\(h.name) — LDAC not checked"
         default: return "\(h.name) — LDAC"
         }
     }

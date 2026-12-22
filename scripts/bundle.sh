@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds build/HiResBuddy.app (release): the menu bar app, its transport helper and — when driver/build.sh has
-# been run — the driver with its installer for the app's «Установить драйвер…».
+# been run — the driver with its installer for the app's "Install Driver…".
 set -eu
 cd "$(dirname "$0")/.."
 

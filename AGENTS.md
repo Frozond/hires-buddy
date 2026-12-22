@@ -19,7 +19,7 @@ A macOS menu bar app that streams the Mac's sound to Bluetooth headphones over L
 
 - **Headphones:** opening an AVDTP channel while macOS is playing to the headphones makes them drop the Bluetooth link about 5 seconds later, and they don't reconnect by themselves. Run `hiresbuddy-cli probe` only when macOS isn't playing to them. The app learns codecs from its own streams, so keep `HeadphoneDiscovery.probeLDAC` out of it.
 - **Ending a stream:** however it ends, the previous output device comes back, and headphones that are still in range return to macOS. That includes errors, quitting, and the next launch after a crash.
-- **Language:** text in the app is Russian. Code, comments and commit messages are English.
+- **Language:** everything is in English: text in the app, code, comments, docs and commit messages.
 - **Other people's code:** leave `third_party/` and `driver/BlackHole/` unchanged. Adapt them in `Sources/CLDAC/`, `Sources/CAptX/` and `driver/build.sh`.
 - **Driver:** `sudo driver/uninstall.sh` removes it. Installing and removing both restart the Mac's audio service.
 - **Bluetooth captures:** stop `scripts/hci-capture.sh` with Ctrl-C or a plain `kill`, so the last log lines are written; `kill -9` leaves its logger running. Give `scripts/hci-report.py` the headphones' address with `--addr`; otherwise it guesses.

@@ -1,125 +1,125 @@
-# HiRes Buddy — дизайн
+# HiRes Buddy — design
 
-Дата: 2026-10-16. Статус: исходный замысел, в основном реализован (этапы 1–2). Где он расходится с кодом, верен код.
+Date: 2026-10-16. Status: the original idea, mostly implemented (stages 1–2). Where it differs from the code, the code is right.
 
-## Зачем
+## Why
 
-macOS отдаёт звук в Bluetooth-наушники только через SBC или AAC. Наушники с LDAC (Sony WH-1000XM4 и другие) на Mac работают в AAC. Пользователь хочет слушать музыку с Mac в LDAC (и aptX HD, если наушники его поддерживают) из любого плеера, с переключением качества на лету и видимым статусом потока.
+macOS sends sound to Bluetooth headphones only as SBC or AAC. Headphones with LDAC (Sony WH-1000XM4 and others) run in AAC on a Mac. The user wants to listen to music from the Mac in LDAC (and aptX HD, if the headphones support it) from any player, with quality switching on the fly and a visible stream status.
 
-Экспериментально доказано (16.10.2026, macOS 15.7.4, Apple Silicon, WH-1000XM4): обычное приложение может открыть AVDTP-каналы к наушникам, договориться об LDAC и стримить звук. Прототип — `player/ldacplay.m`. Этот документ описывает превращение прототипа в постоянную программу.
+Proven by experiment (2026-10-16, macOS 15.7.4, Apple Silicon, WH-1000XM4): an ordinary app can open AVDTP channels to the headphones, agree on LDAC and stream sound. The prototype is `player/ldacplay.m`. This document describes turning the prototype into a permanent program.
 
-## Что это
+## What it is
 
-Приложение в строке меню, в духе AirBuddy. Иконка наушников; по клику — панель. Главное действие — один тумблер «Hi-Res (LDAC)» для наушников, доступный из строки меню (и из Пункта управления там, где ОС это позволяет).
+A menu bar app in the spirit of AirBuddy. A headphones icon; clicking it opens a panel. The main action is a single "Hi-Res (LDAC)" toggle for the headphones, available from the menu bar (and from Control Center where the OS allows it).
 
-Когда LDAC включён, в системе появляется устройство вывода «<Имя наушников> (LDAC)». Любой плеер (VOX, Spotify, браузер) играет в него, приложение кодирует звук в LDAC и отдаёт в наушники. Пользователь не меняет свои плееры.
+When LDAC is on, an output device called "<Headphone name> (LDAC)" appears in the system. Any player (VOX, Spotify, a browser) plays into it, the app encodes the sound to LDAC and sends it to the headphones. The user doesn't change their players.
 
-## Цели
+## Goals
 
-1. Звук с любого приложения Mac в наушники по LDAC без потерь до кодера.
-2. Переключение качества LDAC (990 / 660 / 330 / Авто) на лету, без обрыва звука — чтобы можно было вслушиваться в один и тот же фрагмент.
-3. Первый экран панели — статус потока для отладки: кодек, частота, битрейт, пакеты, провалы, аптайм.
-4. Любые наушники с LDAC; aptX HD как второй кодек.
-5. Клавиши громкости Mac работают.
+1. Sound from any Mac app to the headphones over LDAC, lossless up to the encoder.
+2. Switching LDAC quality (990 / 660 / 330 / Auto) on the fly, without a break in the sound, so that one can listen closely to the same passage.
+3. The panel's first screen is the stream status for debugging: codec, sample rate, bitrate, packets, drops, uptime.
+4. Any headphones with LDAC; aptX HD as the second codec.
+5. The Mac's volume keys work.
 
-## Не-цели (сейчас)
+## Non-goals (for now)
 
-- ANC, эквалайзер, другие фирменные настройки Sony/прочих.
-- Микрофон / звонки через LDAC. HFP остаётся у системы как есть.
-- Поддержка Intel Mac и macOS < 15 (не проверяется; может работать).
-- Статистика качества связи (RSSI, ретрансмиты) — отдельная секция позже, когда поток стабилен.
-- Кнопки громкости на наушниках (AVRCP) — второй этап.
+- ANC, equalizer and other proprietary settings from Sony or anyone else.
+- Microphone / calls over LDAC. HFP stays with the system as is.
+- Support for Intel Macs and macOS < 15 (not tested; may work).
+- Link quality statistics (RSSI, retransmissions): a separate section later, once the stream is stable.
+- Volume buttons on the headphones (AVRCP): second stage.
 
-## Анти-цели
+## Anti-goals
 
-- Приложение не должно оставлять наушники в «полумёртвом» состоянии (HFP без A2DP) после выключения LDAC или выхода: выключение обязано вернуть системный A2DP (достаточно разорвать и восстановить baseband-соединение).
-- Не должно ломать работу наушников с телефоном или другими устройствами.
-- Никакого ресемплинга или обработки звука кроме: применения системной громкости и даунсемплинга >96 кГц (предел LDAC).
+- The app must not leave the headphones in a "half-dead" state (HFP without A2DP) after LDAC is switched off or the app quits: switching off must bring the system A2DP back (dropping and restoring the baseband connection is enough).
+- It must not break the headphones' work with a phone or other devices.
+- No resampling or sound processing except applying the system volume and downsampling >96 kHz (LDAC's limit).
 
-## Как это устроено
+## How it works
 
-### Компоненты
+### Components
 
 ```
-┌─────────────────────┐   PCM (CoreAudio)   ┌──────────────────┐   L2CAP   ┌──────────┐
-│ Виртуальное         │ ───────────────────▶│ HiRes Buddy.app  │ ─────────▶│ Наушники │
-│ аудиоустройство     │                     │ menubar + стример│           │ (LDAC)   │
-│ (BlackHole, driver) │                     │ + helper-процесс │           └──────────┘
+┌─────────────────────┐   PCM (CoreAudio)   ┌──────────────────┐   L2CAP   ┌────────────┐
+│ Virtual audio       │ ───────────────────▶│ HiRes Buddy.app  │ ─────────▶│ Headphones │
+│ device              │                     │ menubar+streamer │           │ (LDAC)     │
+│ (BlackHole, driver) │                     │ + helper process │           └────────────┘
 └─────────────────────┘                     └──────────────────┘
 ```
 
-1. **Виртуальное аудиоустройство.** Форк BlackHole (GPL-3; личное использование). Собирается как отдельный HAL-драйвер с собственным именем и bundle id, 2 канала, 24-бит/float32, частоты 44.1/48/88.2/96 кГц, с контролем громкости. Устанавливается в `/Library/Audio/Plug-Ins/HAL/` (один раз, с запросом пароля через приложение). Имя устройства в системе: «<Имя наушников> (LDAC)»; если имя нельзя менять динамически в HAL — «HiRes Buddy (LDAC)».
-2. **Стример** (внутри .app, Swift + ObjC-мост к существующему коду): читает PCM с виртуального устройства (CoreAudio input side BlackHole), применяет громкость устройства, кодирует libldac, пакует RTP, пишет в транспортный L2CAP-сокет. Логика AVDTP (DISCOVER → GET_CAP → SET_CONF → OPEN → START, SUSPEND/CLOSE) — перенос из `ldacplay.m`.
-3. **Helper-процесс** `hiresbuddy-transport` (внутри бандла): открывает второй L2CAP-канал на PSM 0x19 (транспорт) и передаёт сокет приложению через unix-socket + SCM_RIGHTS. Нужен потому, что bluetoothd даёт одной XPC-сессии один канал на PSM.
-4. **Панель** (SwiftUI, `MenuBarExtra`).
+1. **Virtual audio device.** A fork of BlackHole (GPL-3; personal use). Built as a separate HAL driver with its own name and bundle id, 2 channels, 24-bit/float32, sample rates 44.1/48/88.2/96 kHz, with volume control. Installed into `/Library/Audio/Plug-Ins/HAL/` (once, with a password prompt through the app). The device's name in the system: "<Headphone name> (LDAC)"; if the name can't be changed dynamically in the HAL, "HiRes Buddy (LDAC)".
+2. **Streamer** (inside the .app, Swift + an ObjC bridge to the existing code): reads PCM from the virtual device (BlackHole's CoreAudio input side), applies the device's volume, encodes with libldac, packs RTP, writes to the L2CAP transport socket. The AVDTP logic (DISCOVER → GET_CAP → SET_CONF → OPEN → START, SUSPEND/CLOSE) is ported from `ldacplay.m`.
+3. **Helper process** `hiresbuddy-transport` (inside the bundle): opens the second L2CAP channel on PSM 0x19 (the transport) and passes the socket to the app over a unix socket + SCM_RIGHTS. Needed because bluetoothd gives one XPC session one channel per PSM.
+4. **Panel** (SwiftUI, `MenuBarExtra`).
 
-### Ключевые механизмы (уже проверены в прототипе — не переизобретать)
+### Key mechanisms (already proven in the prototype — don't reinvent)
 
-- Открытие L2CAP на уже подключённом устройстве: **только** через приватный `CBClassicPeer`: `[[dev classicPeer] setConnectL2CAPCallback:^(CBL2CAPChannel *ch, long code)]` + `[peer openL2CAPChannel:0x19]`. Публичный `IOBluetoothL2CAPChannel` на подключённом устройстве открывает и тут же закрывает канал (см. `player/ldacplay.m`, комментарии).
-- У `CBL2CAPChannel` есть `_socketFD` (SOCK_STREAM). Каждый `write()` = один L2CAP SDU, наушники принимают RTP-пакеты именно так.
-- Перехват A2DP у macOS: `closeConnection` на устройстве, затем сразу `openL2CAPChannel:` — bluetoothd поднимает ACL и шлёт наш connect первым, раньше своего A2DP. Если первая попытка даёт 704/454 — повтор каждые 2 с до 8 раз.
-- Во время потока bluetoothd раз в ~10 с пытается поднять свой A2DP; наушники ему отказывают, но ответ может прилететь в наш сигнальный канал — игнорировать, не рвать поток.
-- Info.plist обязан содержать `NSBluetoothAlwaysUsageDescription`.
+- Opening L2CAP on an already connected device: **only** through the private `CBClassicPeer`: `[[dev classicPeer] setConnectL2CAPCallback:^(CBL2CAPChannel *ch, long code)]` + `[peer openL2CAPChannel:0x19]`. On a connected device the public `IOBluetoothL2CAPChannel` opens the channel and immediately closes it (see the comments in `player/ldacplay.m`).
+- `CBL2CAPChannel` has `_socketFD` (SOCK_STREAM). Each `write()` = one L2CAP SDU; that is exactly how the headphones accept RTP packets.
+- Taking A2DP over from macOS: `closeConnection` on the device, then `openL2CAPChannel:` right away — bluetoothd brings the ACL up and sends our connect first, before its own A2DP. If the first attempt gives 704/454, retry every 2 s up to 8 times.
+- During the stream bluetoothd tries to bring up its own A2DP about every 10 s; the headphones refuse it, but the reply may land in our signaling channel — ignore it, don't break the stream.
+- Info.plist must contain `NSBluetoothAlwaysUsageDescription`.
 
-### Поток, качество и Авто
+### Stream, quality and Auto
 
-- Кодер: libldac (AOSP, Apache 2.0), `ldacBT_init_handle_encode(mtu=679, eqmid, STEREO, fmt, sf)`. Переключение 990/660/330 — `ldacBT_set_eqmid`, на лету, поток не прерывается.
-- **Авто**: старт с HQ (990). Признак провала — переполнение сокета (`write` блокируется/EAGAIN дольше N мс) или рост очереди; при 3 провалах за 10 с → ступень ниже. При 60 с без провалов → ступень выше. Текущий битрейт виден в панели.
-- Упреждение буфера 250 мс.
-- **Частота следует за источником**: частота виртуального устройства = то, что выставил плеер (или система); стример договаривается с наушниками о той же частоте (44.1/48/88.2/96). Смена частоты = переинициализация кодера и реконфигурация AVDTP (короткая пауза, допустимо). Выше 96 кГц — даунсемплинг системой до 96.
-- **aptX HD**: кодер `aptx_hd` из FFmpeg (libavcodec, LGPL). Выбирается, если наушники объявили vendor codec Qualcomm (vendor 0x00D7, codec 0x0024) и пользователь выбрал его. Не тестируется на XM4 (нет поддержки). Реализуется после LDAC.
+- Encoder: libldac (AOSP, Apache 2.0), `ldacBT_init_handle_encode(mtu=679, eqmid, STEREO, fmt, sf)`. Switching 990/660/330 is `ldacBT_set_eqmid`, on the fly, without interrupting the stream.
+- **Auto**: starts at HQ (990). The sign of a drop is the socket overflowing (`write` blocks/EAGAIN for longer than N ms) or the queue growing; 3 drops in 10 s → one step down. 60 s without drops → one step up. The current bitrate is visible in the panel.
+- Buffer lead: 250 ms.
+- **The sample rate follows the source**: the virtual device's rate = whatever the player (or the system) set; the streamer agrees on the same rate with the headphones (44.1/48/88.2/96). A rate change = re-initializing the encoder and reconfiguring AVDTP (a short pause, acceptable). Above 96 kHz, the system downsamples to 96.
+- **aptX HD**: the `aptx_hd` encoder from FFmpeg (libavcodec, LGPL). Chosen if the headphones announced the Qualcomm vendor codec (vendor 0x00D7, codec 0x0024) and the user picked it. Not tested on the XM4 (no support). Implemented after LDAC.
 
-### Панель
+### Panel
 
-Первый экран (статус потока):
-- Наушники: имя, подключены/нет, заряд (если доступен через IOBluetooth battery или AVRCP — иначе не показывать).
-- LDAC: тумблер вкл/выкл.
-- Кодек и режим: «LDAC · 96 kHz · 990 kbps» / «AAC (система)».
-- Качество: сегмент 990 / 660 / 330 / Авто.
-- Статистика сессии: пакетов, провалов (переключений вниз), аптайм, текущая задержка буфера.
-- Выбор устройства: список сопряжённых наушников с LDAC/aptX HD.
+First screen (stream status):
+- Headphones: name, connected or not, battery level (if available through IOBluetooth battery or AVRCP — otherwise don't show it).
+- LDAC: on/off toggle.
+- Codec and mode: "LDAC · 96 kHz · 990 kbps" / "AAC (system)".
+- Quality: a 990 / 660 / 330 / Auto segmented control.
+- Session statistics: packets, drops (switches down), uptime, current buffer delay.
+- Device choice: a list of paired headphones with LDAC/aptX HD.
 
-Настройки (вторая вкладка/окно): автоперехват при подключении, качество по умолчанию, запуск при входе, установка/удаление драйвера.
+Settings (second tab/window): automatic takeover on connection, default quality, launch at login, installing/removing the driver.
 
-### Громкость
+### Volume
 
-Клавиши Mac меняют громкость виртуального устройства; стример читает её и применяет перед кодером (float, 24-бит — без слышимых потерь). Кнопки наушников — второй этап (AVRCP, PSM 0x17; риск, что bluetoothd не отдаст канал).
+The Mac's keys change the virtual device's volume; the streamer reads it and applies it before the encoder (float, 24-bit — no audible loss). The headphones' buttons are second stage (AVRCP, PSM 0x17; the risk is that bluetoothd won't give up the channel).
 
-### Выключение / выход
+### Switching off / quitting
 
-Выкл LDAC: SUSPEND+CLOSE AVDTP, закрыть каналы, `closeConnection` + дать системе переподключиться (или `openConnection`) — macOS сама поднимет AAC. Вернуть прежнее устройство вывода. Выход из приложения делает то же самое.
+LDAC off: SUSPEND+CLOSE AVDTP, close the channels, `closeConnection` + let the system reconnect (or `openConnection`) — macOS brings AAC up by itself. Put the previous output device back. Quitting the app does the same.
 
-## Ограничения
+## Limitations
 
-- Приватный API CoreBluetooth; может сломаться с обновлением macOS. Приложение должно явно сообщать «не удалось открыть канал» с кодом, не зависать.
-- Без App Store, без нотаризации — локальная сборка, ad-hoc подпись.
-- GPL для драйвера (BlackHole) — приемлемо для личного использования; при публикации учитывать.
+- Private CoreBluetooth API; may break with a macOS update. The app must say "couldn't open the channel" explicitly, with a code, and not hang.
+- No App Store, no notarization — a local build with an ad-hoc signature.
+- GPL for the driver (BlackHole) — acceptable for personal use; take it into account when publishing.
 
-## Что решено мной (можно оспорить)
+## What I decided (open to challenge)
 
-- Виртуальное устройство присутствует в системе постоянно, имя фиксированное «HiRes Buddy» (BlackHole — статический HAL-плагин; динамическое появление/переименование — отдельный проект).
-- Частота меняется только когда плеер сам переключает nominal sample rate устройства (VOX, Audirvana). Смена = CLOSE → новый handshake, пауза ~2 с, допустимо. Источники без управления частотой (Spotify, браузер) ресемплит macOS до текущей. AVDTP RECONFIGURE без обрыва — опциональный спайк на XM4.
-- SCO (звонок, FaceTime, Siri) во время LDAC: SUSPEND по событию SCO-open, START по SCO-close; Авто-режим на этот интервал отключён.
-- aptX HD тестируется на HUAWEI FreeBuds Pro 4 (есть у пользователя), если они объявят кодек Qualcomm в GET_CAP; если нет — aptX HD остаётся за флагом, без гарантии.
+- The virtual device is always present in the system under the fixed name "HiRes Buddy" (BlackHole is a static HAL plug-in; appearing/renaming dynamically is a separate project).
+- The sample rate changes only when the player itself switches the device's nominal sample rate (VOX, Audirvana). A change = CLOSE → a new handshake, a pause of ~2 s, acceptable. Sources without rate control (Spotify, a browser) are resampled by macOS to the current rate. AVDTP RECONFIGURE without a break is an optional spike on the XM4.
+- SCO (a call, FaceTime, Siri) during LDAC: SUSPEND on the SCO-open event, START on SCO-close; Auto mode is off for that interval.
+- aptX HD is tested on HUAWEI FreeBuds Pro 4 (the user has them), if they announce the Qualcomm codec in GET_CAP; if not, aptX HD stays behind a flag, with no guarantee.
 
-- Swift + SwiftUI для UI, ObjC для Bluetooth/кодера. Xcode-проект, не SPM-only (нужен бандл с helper и драйвер).
-- BlackHole как основа драйвера, а не написание HAL с нуля.
-- Helper-процесс для транспортного канала (а не попытка второй XPC-сессии в одном процессе).
-- Авто-режим по признаку заполнения сокета, а не по RSSI (RSSI не показывает потери на линке).
+- Swift + SwiftUI for the UI, ObjC for Bluetooth/the encoder. An Xcode project, not SPM-only (a bundle with the helper and the driver is needed).
+- BlackHole as the driver's base, rather than writing a HAL driver from scratch.
+- A helper process for the transport channel (rather than trying a second XPC session in one process).
+- Auto mode driven by how full the socket is, not by RSSI (RSSI doesn't show losses on the link).
 
-## Что оставлено строителю
+## What is left to the builder
 
-- Структура Xcode-проекта, именование таргетов.
-- Как читать PCM с BlackHole (AudioUnit HAL input vs. AudioDeviceIOProc).
-- Точные пороги Авто-режима.
-- Формат хранения настроек (UserDefaults).
+- The Xcode project's structure, target naming.
+- How to read PCM from BlackHole (AudioUnit HAL input vs. AudioDeviceIOProc).
+- The exact Auto mode thresholds.
+- The format for storing settings (UserDefaults).
 
-## Поэтапность
+## Stages
 
-1. Стример как библиотека + CLI (перенос из `ldacplay.m`, тесты на XM4).
-2. Драйвер (форк BlackHole) + чтение PCM → стример. Звук из VOX в LDAC.
-3. Menubar-панель: тумблер, качество, статус.
-4. Авто-режим, следование за частотой, громкость.
-5. Мультиустройство, aptX HD.
-6. AVRCP-громкость, статистика связи.
-7. Виджет/кнопка в Пункте управления (Control Center). На macOS 15 сторонние контролы в Пункте управления недоступны; доступны с macOS 26 (WidgetKit controls). До этого — только иконка в строке меню и глобальная горячая клавиша.
+1. The streamer as a library + CLI (ported from `ldacplay.m`, tests on the XM4).
+2. The driver (a BlackHole fork) + reading PCM → streamer. Sound from VOX in LDAC.
+3. Menubar panel: toggle, quality, status.
+4. Auto mode, following the sample rate, volume.
+5. Multiple devices, aptX HD.
+6. AVRCP volume, link statistics.
+7. A widget/button in Control Center. On macOS 15 third-party controls in Control Center aren't available; they are from macOS 26 (WidgetKit controls). Until then, only the menu bar icon and a global hotkey.

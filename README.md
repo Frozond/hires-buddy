@@ -6,9 +6,9 @@ macOS only sends audio to Bluetooth headphones as SBC or AAC. This project strea
 to LDAC or aptX HD headphones from a menu bar app — a thing macOS itself can't do.
 
 **Status: stage 2 in progress — menu bar app with Auto quality, rate following and aptX HD.**
-`HiRes Buddy.app` lives in the menu bar: a «Hi-Res» toggle sends everything the Mac plays to the selected
+`HiRes Buddy.app` lives in the menu bar: a "Hi-Res" toggle sends everything the Mac plays to the selected
 headphones over LDAC or aptX HD, at the rate the player sets (LDAC 44.1–96 kHz, aptX HD 44.1/48 kHz); LDAC
-quality is 990/660/330 kbps or «Авто» and switches on the fly, the panel shows the stream stats (codec,
+quality is 990/660/330 kbps or "Auto" and switches on the fly, the panel shows the stream stats (codec,
 rate, bitrate, packets, drops, uptime, buffer); see [Codecs, quality, sample rate](#codecs-quality-sample-rate).
 Switching off (or quitting) hands the headphones back to macOS (AAC/SBC) and puts the previous output back.
 Tested on Sony WH-1000XM4 (LDAC), macOS 15 / Apple Silicon; aptX HD awaits its first hardware check. Design:
@@ -27,7 +27,7 @@ open build/HiResBuddy.app
 Or double-click `launch.command` in Finder. It builds the app, quits the copy that is already running and starts
 the new one; it builds the driver too when this Mac has none installed.
 
-The driver can be installed from the app ("Установить драйвер…", asks for the administrator
+The driver can be installed from the app ("Install Driver…", asks for the administrator
 password) or by hand: `sudo driver/install.sh` (root cannot read `~/Downloads`/`~/Desktop`/`~/Documents`
 — if the checkout is there, copy `driver/install.sh` and `driver/build/` to `/tmp` first).
 `driver/uninstall.sh` removes it.
@@ -45,14 +45,14 @@ and any app plays through LDAC; the Mac's volume keys keep working.
 - **Codec.** LDAC (Sony, 44.1–96 kHz, 990/660/330 kbps) or aptX HD (Qualcomm, 24-bit, 44.1/48 kHz,
   constant 576 kbps at 48 kHz). Which ones the headphones offer is learned from the first stream (the
   session logs every endpoint's codec from GET_ALL_CAPABILITIES / GET_CAPABILITIES) and remembered per headphones; the list shows
-  it («WH-1000XM4 — LDAC»). The default is LDAC when the headphones have it, else aptX HD; on headphones
+  it ("WH-1000XM4 — LDAC"). The default is LDAC when the headphones have it, else aptX HD; on headphones
   never streamed to the first try is LDAC, and if they turn out to have aptX HD only the app retries with
   aptX HD by itself (the headphones go back to macOS for a moment in between: the failed try returns
-  them). The «LDAC | aptX HD» picker appears only for headphones that offer both; the choice is remembered
+  them). The "LDAC | aptX HD" picker appears only for headphones that offer both; the choice is remembered
   per headphones. Switching it while streaming renegotiates the stream on the same link (AVDTP CLOSE, then
   a new SET_CONFIGURATION / OPEN / START) — the headphones stay with HiRes Buddy, a short gap in the sound.
-  The status line shows «aptX HD · 48 kHz · 576 kbps» / «LDAC · 96 kHz · 990 kbps».
-- **Quality (LDAC only).** 990/660/330 kbps or «Авто» (the default on a fresh install): Auto runs Sony's
+  The status line shows "aptX HD · 48 kHz · 576 kbps" / "LDAC · 96 kHz · 990 kbps".
+- **Quality (LDAC only).** 990/660/330 kbps or "Auto" (the default on a fresh install): Auto runs Sony's
   LDAC ABR (libldac's `ldac_ABR_Proc`, the algorithm Android uses), fed every 100 ms with a transmit-queue
   depth built from our own link evidence (packets overdue in the send queue, the socket backlog, refused
   writes, pacer drops, and the headphones' Delay Reports when they send them). It starts at 990 and moves
@@ -60,13 +60,13 @@ and any app plays through LDAC; the Mac's volume keys keep working.
   shows them) — down at once when the queue backs up, back up one step after a few clean seconds. After a
   [collapse](GLOSSARY.md) Auto holds one step below the quality that was playing (60 s at first), longer each
   time it recurs (up to 10 min). The labels follow the stream's rate (909/606/303 at 44.1/88.2 kHz).
-  aptX HD has no quality levels: the picker is hidden and the saved Авто is kept for LDAC.
+  aptX HD has no quality levels: the picker is hidden and the saved Auto is kept for LDAC.
 - **Sample rate.** The stream follows the rate the player sets on the "HiRes Buddy" device (VOX, Audirvana,
   Music with lossless switch it per track): LDAC renegotiates to 44.1/48/88.2/96 kHz (AVDTP RECONFIGURE,
   or CLOSE and renegotiate when the headphones refuse it); above 96 kHz the device is set to 96 kHz. aptX HD
   runs at 44.1/48 kHz only: an 88.2/96 kHz source sets the device back to 48 kHz (macOS resamples) and the
   stream stays at 48 kHz; a 44.1 ↔ 48 kHz change closes and renegotiates the stream (no RECONFIGURE).
-- **Stats.** «Провалы» counts pacer drops (the sender stalled); «Выброшено» is the audio lost to the
+- **Stats.** "Drops" counts pacer drops (the sender stalled); "Lost" is the audio lost to the
   listener — the queue thrown away at a drop, a rate/codec switch or a resume, or trimmed by its cap — not
   what was drained while the headphones had paused the stream themselves (nothing plays then anyway).
 
@@ -74,16 +74,16 @@ CLI: `hiresbuddy-cli play|system --codec ldac|aptxhd` (default `ldac`; `--qualit
 refuses an 88.2/96 kHz file with aptX HD — there is no resampler).
 
 If the sink rejects the setup, the session renegotiates by itself. After switching off, the headphones
-take a few seconds to come back to macOS; the panel shows "Возвращаю наушники системе…" meanwhile, and
-Quit waits for it (pressing «Выход» again quits at once). If the headphones go away by themselves
-(switched off, out of range), the panel says «Наушники отключились», the output goes back at once and
+take a few seconds to come back to macOS; the panel shows "Returning the headphones to macOS…" meanwhile, and
+Quit waits for it (pressing "Quit" again quits at once). If the headphones go away by themselves
+(switched off, out of range), the panel says "The headphones disconnected", the output goes back at once and
 nothing tries to page them.
 
 ## Release notes / migration
 
 - **Stage 1 → stage 2: the quality setting.** Stage 1 saved a manual quality (`defaultQuality`); stage 2
-  adds «Авто» and makes it the default for new installs. An existing stage-1 choice is kept as that manual
-  quality (not switched to Auto); pick «Авто» in the panel to try it.
+  adds "Auto" and makes it the default for new installs. An existing stage-1 choice is kept as that manual
+  quality (not switched to Auto); pick "Auto" in the panel to try it.
 - **Codec cache.** Codecs are now remembered per headphones (`codecCaps.<addr>`); the stage-1 LDAC cache
   (`ldacRates.<addr>`) is still read for the list. A stream's start replaces the cache with what it found
   when every endpoint answered; later renegotiations (rate change, codec switch) only add to it.
@@ -111,8 +111,8 @@ nothing tries to page them.
   them (or disconnect/reconnect them in the Bluetooth menu).
 
 - **Codec support is learned, not probed.** The app never queries headphones it is not streaming to; the
-  list shows «LDAC не проверено» until the first stream. A stream remembers the codecs it saw; one whose
-  free endpoints have neither LDAC nor aptX HD says «Наушники не поддерживают Hi-Res кодеки» and the panel
+  list shows "LDAC not checked" until the first stream. A stream remembers the codecs it saw; one whose
+  free endpoints have neither LDAC nor aptX HD says "The headphones don't support Hi-Res codecs" and the panel
   keeps that as a hint, but the toggle stays available for a retry. When every endpoint is busy (e.g.
   another host), nothing is remembered. Every stream asks all free endpoints for their codecs before
   configuring one (one extra round trip each), so what is remembered is the headphones' whole offer. An

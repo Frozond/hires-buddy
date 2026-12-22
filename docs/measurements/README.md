@@ -83,7 +83,7 @@ Left over from the stage 2 plan. None of these has a written result in this fold
 - **Outside confirmation:** Sony's and Huawei's own apps show the codec and rate our panel shows, and the SET_CONFIGURATION bytes in a capture match Android's.
 - **Sound:** a spectrogram of LDAC at 96 kHz recorded from the headphones, if a measuring microphone is at hand.
 
-## Фаззинг и санитайзеры
+## Fuzzing and sanitizers
 
 Code that reads bytes from the headphones, and the aptX HD encoder, run under libFuzzer; the whole XCTest suite
 runs under ThreadSanitizer and AddressSanitizer. Neither needs hardware.

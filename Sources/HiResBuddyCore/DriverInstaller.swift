@@ -9,8 +9,8 @@ enum DriverInstaller {
 
         var description: String {
             switch self {
-            case .notBundled: return "Драйвер не входит в эту сборку: driver/build.sh, затем scripts/bundle.sh"
-            case .failed(let why): return "Установка не удалась: \(why)"
+            case .notBundled: return "This build doesn't include the driver: run driver/build.sh, then scripts/bundle.sh"
+            case .failed(let why): return "Installation failed: \(why)"
             }
         }
     }
