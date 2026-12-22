@@ -105,15 +105,12 @@ final class OutputDeviceSwitcherManualChangeTests: XCTestCase {
 }
 
 final class OutputDeviceSwitcherPersistenceTests: XCTestCase {
-    private var defaults: UserDefaults!
-    private var suite = ""
+    private var settings: TemporaryDefaults!
+    private var defaults: UserDefaults { settings.defaults }
 
-    override func setUp() {
-        suite = "OutputDeviceSwitcherPersistenceTests.\(UUID())"
-        defaults = UserDefaults(suiteName: suite)!
-    }
+    override func setUp() { settings = TemporaryDefaults() }
 
-    override func tearDown() { defaults.removePersistentDomain(forName: suite) }
+    override func tearDown() { settings = nil }
 
     func testSwitchPersistsAndRestoreClears() throws {
         let dir = FakeDirectory([speakers, headphones, hiresBuddy], defaultOutput: headphones.id)
