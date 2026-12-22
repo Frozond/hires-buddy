@@ -71,6 +71,18 @@ measurement write-ups `YYYY-MM-DD-<device>.md` in this directory.
 Tests for the tooling: `scripts/test-tools.sh` (fixtures in `Tests/Fixtures/hci/` are synthetic,
 modelled on the real line formats).
 
+## Still to check on real headphones
+
+Left over from the stage 2 plan. None of these has a written result in this folder yet.
+
+- **XM4, Auto:** it holds 990 kbps in clean air, and steps down without an audible gap when Wi-Fi is busy.
+- **XM4, sample rate:** a player going 44.1 → 96 → 44.1 kHz causes only a short pause.
+- **XM4, losses:** whether packets go missing on the radio or in our own queue, at 990 kbps with interference and at 660 kbps.
+- **XM4, the glitch 10–20 s into a stream:** whether `hiresbuddy-cli system --start-delay 12` removes it.
+- **FreeBuds Pro 4:** whether they offer aptX HD to a Mac, and whether it plays cleanly.
+- **Outside confirmation:** Sony's and Huawei's own apps show the codec and rate our panel shows, and the SET_CONFIGURATION bytes in a capture match Android's.
+- **Sound:** a spectrogram of LDAC at 96 kHz recorded from the headphones, if a measuring microphone is at hand.
+
 ## Фаззинг и санитайзеры
 
 Code that reads bytes from the headphones, and the aptX HD encoder, run under libFuzzer; the whole XCTest suite

@@ -55,8 +55,8 @@ and any app plays through LDAC; the Mac's volume keys keep working.
   writes, pacer drops, and the headphones' Delay Reports when they send them). It starts at 990 and moves
   along libldac's ladder 990 → 660 → 492 → 396 → 330 (492/396 are ABR-only steps; the panel's caption
   shows them) — down at once when the queue backs up, back up one step after a few clean seconds. After a
-  stall Auto holds one step below the quality that stalled (60 s at first), longer each time it recurs (up
-  to 10 min). The labels follow the stream's rate (909/606/303 at 44.1/88.2 kHz).
+  [collapse](GLOSSARY.md) Auto holds one step below the quality that was playing (60 s at first), longer each
+  time it recurs (up to 10 min). The labels follow the stream's rate (909/606/303 at 44.1/88.2 kHz).
   aptX HD has no quality levels: the picker is hidden and the saved Авто is kept for LDAC.
 - **Sample rate.** The stream follows the rate the player sets on the "HiRes Buddy" device (VOX, Audirvana,
   Music with lossless switch it per track): LDAC renegotiates to 44.1/48/88.2/96 kHz (AVDTP RECONFIGURE,
@@ -95,8 +95,8 @@ nothing tries to page them.
   music, noticeable for video and games.
 - **Any SCO on the headphones kills the stream.** A call, Siri, or any app opening the headphones'
   microphone switches them to the hands-free profile; A2DP (and with it the LDAC stream) ends.
-- **Radio stutter at 990 kbps.** HQ needs a clean 2.4 GHz channel and short range; with Wi-Fi traffic or
-  a body in the way, 660 kbps (the default) is the stable choice.
+- **Radio stutter at 990 kbps.** HQ needs a clean 2.4 GHz channel and short range. With Wi-Fi traffic or
+  a body in the way, Auto (the default) steps down by itself; 660 kbps is the stable fixed choice.
 - **One glitch 10–20 s into a stream.** `bluetoothd` retries its own A2DP connection and the headphones
   reject it; there may be one short dropout when that happens.
 - **Microphone permission is asked again after each rebuild.** The bundle is ad-hoc signed, so TCC sees
@@ -177,19 +177,8 @@ awaits its first hardware check — reports welcome.
 
 ## Layout
 
-- `Sources/HiResBuddy/` — the menu bar app (SwiftUI `MenuBarExtra`); `Sources/HiResBuddyCore/` — session
-  controller, streamer, capture, device switching, headphone discovery; `Sources/BTStream/` — AVDTP
-  session and L2CAP (Objective-C); `Sources/hiresbuddy-transport/` — the transport-channel helper;
-  `Sources/LDACEncoder/` — Swift wrapper over libldac; `Sources/AptXEncoder/` — aptX HD encoder;
-  `Sources/hiresbuddy-cli/` — the CLI.
-- `driver/` — the "HiRes Buddy" virtual audio device (BlackHole fork) build/install scripts.
-- `scripts/bundle.sh` — assembles `build/HiResBuddy.app`; `scripts/hci-capture.sh`, `scripts/hci-report.py` — measurement tooling (tests: `scripts/test-tools.sh`).
-- `player/`, `spike/` — the original prototype and probes.
-- `third_party/libldac/` — Sony's LDAC encoder from AOSP, Apache 2.0, vendored unchanged.
-- `third_party/ffmpeg-aptx/` — FFmpeg's aptX / aptX HD encoder (`aptx.c`, `aptx.h`, `aptxenc.c`), LGPL-2.1+,
-  vendored unchanged; `Sources/CAptX/` builds it against a small libavcodec stand-in, `Sources/AptXEncoder/`
-  wraps it in Swift.
-- `docs/superpowers/specs/` — design.
+[ARCHITECTURE.md](ARCHITECTURE.md) shows what lives where and how the sound flows. [GLOSSARY.md](GLOSSARY.md)
+defines the words used for Auto's quality rules.
 
 ## License
 

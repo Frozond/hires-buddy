@@ -1,5 +1,9 @@
 # HiRes Buddy — этап 2: «Hi-Res» для любых кодеков, Авто-качество, частота источника, aptX HD
 
+> **Archived 2026-12-22: built, then partly replaced.** `AutoQualityController` and `LinkBacklogMonitor` no longer exist;
+> Auto's rules are in `Sources/HiResBuddyCore/StreamQuality.swift`. The checks on real headphones that have no written
+> result are listed in `docs/measurements/README.md`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal (обновлено 18.10 по предложениям «как сделал бы профи»: Sony ABR, HCI-измерения, фаззинг, независимая верификация):** Тумблер «Hi-Res» работает с любым поддерживаемым кодеком (LDAC, aptX HD), по умолчанию выбирает подключённые наушники, держит качество LDAC автоматически по состоянию линка, следует за частотой источника без потери потока там, где это возможно, и переживает срыв переговоров без 80-секундных пауз.

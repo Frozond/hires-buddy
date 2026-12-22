@@ -1,5 +1,7 @@
 # HiRes Buddy — этап 1: menubar-тумблер LDAC для системного звука
 
+> **Archived 2026-12-22: finished.** Everything here is in the code. Kept for history.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Приложение в строке меню с тумблером «Hi-Res (LDAC)»: при включении звук любого приложения Mac уходит в наушники по LDAC, с переключателем 990/660/330 на лету и статусом потока на панели.

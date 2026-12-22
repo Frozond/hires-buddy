@@ -11,3 +11,4 @@ media/
 .build/
 /build/
 __pycache__/
+/.scratch/

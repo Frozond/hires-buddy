@@ -1,0 +1,8 @@
+# Keeps other people's code and old files out of agents' searches (ripgrep reads this file).
+# Git, builds and opening a file directly are not affected.
+# To search one of these folders anyway, name it: rg word driver/BlackHole
+
+/driver/BlackHole/
+/third_party/libldac/src/
+/Tests/Fixtures/fuzz/
+/docs/superpowers/plans/archive/
