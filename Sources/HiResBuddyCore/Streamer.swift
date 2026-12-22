@@ -23,12 +23,12 @@ public struct StreamStats: Sendable {
     /// The same audio in seconds (each discard at the rate it was captured at).
     public var discardedSeconds: Double = 0
     /// The part of `discardedFrames` that was lost to the listener: everything but what was drained while the sink
-    /// had suspended the stream (nothing plays then anyway). What the panel shows as «Выброшено».
+    /// had suspended the stream (nothing plays then anyway). What the panel shows as "Lost".
     public var lostFrames: Int = 0
     public var lostSeconds: Double = 0
     /// The codec being streamed.
     public var codec: CodecKind = .ldac
-    /// For the status line: «LDAC», «aptX HD».
+    /// For the status line: "LDAC", "aptX HD".
     public var codecName: String { codec.displayName }
     /// The codec's nominal bitrate: aptX HD's fixed rate (576 kbps at 48 kHz), LDAC's for the quality in use.
     public var nominalBitrateKbps: Int = 0

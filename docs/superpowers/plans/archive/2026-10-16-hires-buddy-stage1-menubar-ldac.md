@@ -1,65 +1,65 @@
-# HiRes Buddy — этап 1: menubar-тумблер LDAC для системного звука
+# HiRes Buddy — stage 1: menubar LDAC toggle for system sound
 
 > **Archived 2026-12-22: finished.** Everything here is in the code. Kept for history.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Приложение в строке меню с тумблером «Hi-Res (LDAC)»: при включении звук любого приложения Mac уходит в наушники по LDAC, с переключателем 990/660/330 на лету и статусом потока на панели.
+**Goal:** A menu bar app with a "Hi-Res (LDAC)" toggle: when it is on, the sound of any Mac app goes to the headphones over LDAC, with a 990/660/330 switch on the fly and the stream status in the panel.
 
-**Architecture:** Виртуальное аудиоустройство «HiRes Buddy» (форк BlackHole, HAL-плагин) принимает системный звук; приложение читает PCM с его input-стороны через CoreAudio IOProc, кодирует libldac и пишет RTP в L2CAP-сокет наушников. AVDTP-переговоры и каналы — перенос из прототипа `player/ldacplay.m` (приватный CBClassicPeer API; транспортный канал через helper-процесс + SCM_RIGHTS). UI — SwiftUI `MenuBarExtra`. Сборка — SwiftPM + скрипт сборки бандла, без Xcode-проекта (кроме драйвера, который собирается xcodebuild из подмодуля BlackHole).
+**Architecture:** The "HiRes Buddy" virtual audio device (a BlackHole fork, HAL plug-in) receives the system sound; the app reads PCM from its input side through a CoreAudio IOProc, encodes it with libldac and writes RTP to the headphones' L2CAP socket. AVDTP negotiation and channels are ported from the prototype `player/ldacplay.m` (private CBClassicPeer API; the transport channel through a helper process + SCM_RIGHTS). UI: SwiftUI `MenuBarExtra`. Build: SwiftPM + a bundle build script, without an Xcode project (except the driver, which xcodebuild builds from the BlackHole submodule).
 
-**Tech Stack:** Swift 6.1 / SwiftUI (macOS 15 SDK), Objective-C (IOBluetooth, CoreBluetooth private API), C (libldac из `third_party/libldac`), CoreAudio HAL, BlackHole (git submodule), SwiftPM, `xcodebuild` только для драйвера.
+**Tech Stack:** Swift 6.1 / SwiftUI (macOS 15 SDK), Objective-C (IOBluetooth, CoreBluetooth private API), C (libldac from `third_party/libldac`), CoreAudio HAL, BlackHole (git submodule), SwiftPM, `xcodebuild` for the driver only.
 
 **Spec:** `docs/superpowers/specs/2026-10-16-hires-buddy-design.md`
 
 ## Global Constraints
 
-- macOS 15+, Apple Silicon; Swift 6 language mode с `-strict-concurrency=minimal` допустимо.
-- Лицензия GPL-3.0; libldac остаётся нетронутым в `third_party/libldac` (Apache 2.0).
-- Любой бандл, трогающий Bluetooth, обязан иметь `NSBluetoothAlwaysUsageDescription` в Info.plist.
-- Никакой обработки звука кроме умножения на громкость и даунсемплинга >96 кГц. Этап 1 фиксирует частоту устройства и потока: **48 кГц** (следование за источником — этап 2).
-- Этап 1 — только LDAC, только одно устройство: адрес берётся из настроек (`UserDefaults` ключ `headphoneAddress`, формат `xx-xx-xx-xx-xx-xx`), первично — из первого сопряжённого устройства с A2DP-сервисом, объявившего LDAC.
-- Выключение тумблера и выход из приложения обязаны вернуть системный A2DP и прежнее устройство вывода (анти-цель спеки).
-- Коммиты малые, с `Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>` в конце.
+- macOS 15+, Apple Silicon; Swift 6 language mode with `-strict-concurrency=minimal` is acceptable.
+- License GPL-3.0; libldac stays untouched in `third_party/libldac` (Apache 2.0).
+- Any bundle that touches Bluetooth must have `NSBluetoothAlwaysUsageDescription` in Info.plist.
+- No sound processing except multiplying by the volume and downsampling >96 kHz. Stage 1 fixes the device's and the stream's sample rate: **48 kHz** (following the source is stage 2).
+- Stage 1 is LDAC only, one device only: the address comes from the settings (`UserDefaults` key `headphoneAddress`, format `xx-xx-xx-xx-xx-xx`), initially from the first paired device with an A2DP service that announced LDAC.
+- Switching the toggle off and quitting the app must bring back the system A2DP and the previous output device (an anti-goal of the spec).
+- Small commits, with `Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>` at the end.
 
 ## Review Focus
 
-1. Наушники отключились посреди потока (ушли к телефону, разряд): приложение обязано остановить поток, вернуть прежний выход, показать «отключены», не зависнуть и не крутить таймер. → Task 5 тест `testSinkDisconnectStopsStreamAndReports`.
-2. Тумблер выключен или приложение закрыто во время потока: системный A2DP должен вернуться (наушники не остаются в HFP-only), выход переключён обратно. → Task 8 шаг ручной проверки + Task 5 `testStopSendsSuspendCloseAndReconnects`.
-3. Переключение качества посреди потока: без щелчка и без обрыва; битрейт в панели меняется в течение 1 с. → Task 4 `testSetQualityMidStreamKeepsFrameContinuity`.
-4. Переполнение сокета (эфир забит): `write()` блокирует; поток не должен копить задержку бесконечно — сбрасываем буфер до 250 мс и считаем провал. → Task 4 `testPacerDropsWhenBehind`.
-5. Нет сопряжённых LDAC-наушников / адрес не задан: тумблер disabled с подсказкой, никаких крэшей на `nil` peer. → Task 7 `testNoDeviceDisablesToggle`.
+1. The headphones disconnected mid-stream (went to the phone, ran out of battery): the app must stop the stream, put the previous output back, show "disconnected", and neither hang nor keep a timer spinning. → Task 5 test `testSinkDisconnectStopsStreamAndReports`.
+2. The toggle is switched off or the app is closed during a stream: the system A2DP must come back (the headphones don't stay HFP-only), the output is switched back. → Task 8 manual check step + Task 5 `testStopSendsSuspendCloseAndReconnects`.
+3. Switching quality mid-stream: no click and no break; the bitrate in the panel changes within 1 s. → Task 4 `testSetQualityMidStreamKeepsFrameContinuity`.
+4. Socket overflow (the air is congested): `write()` blocks; the stream must not build up delay forever — we trim the buffer to 250 ms and count a drop. → Task 4 `testPacerDropsWhenBehind`.
+5. No paired LDAC headphones / no address set: the toggle is disabled with a hint, no crashes on a `nil` peer. → Task 7 `testNoDeviceDisablesToggle`.
 
 ---
 
-## Структура файлов
+## File structure
 
 ```
 Package.swift
 Sources/
-  CLDAC/                      C-таргет: module.modulemap + include/ldacBT.h → third_party/libldac
-  LDACEncoder/                Swift: обёртка кодера
+  CLDAC/                      C target: module.modulemap + include/ldacBT.h → third_party/libldac
+  LDACEncoder/                Swift: encoder wrapper
     LDACEncoder.swift
-  BTStream/                   ObjC: Bluetooth-слой (перенос из player/ldacplay.m)
-    include/BTStream.h        публичный заголовок (все классы ниже)
-    HBL2CAPChannel.m          канал через CBClassicPeer, сокет, read/write
-    HBAVDTP.m                 парсер/билдер сигналов AVDTP (чистые функции над байтами)
+  BTStream/                   ObjC: Bluetooth layer (ported from player/ldacplay.m)
+    include/BTStream.h        public header (all the classes below)
+    HBL2CAPChannel.m          channel through CBClassicPeer, socket, read/write
+    HBAVDTP.m                 AVDTP signal parser/builder (pure functions over bytes)
     HBAVDTPSession.m          state machine: discover→config→open→start / suspend / close
-    HBTransportHelperClient.m запуск helper и приём fd (SCM_RIGHTS)
-    HBPrivateAPI.h            объявления приватных селекторов CBClassicPeer/IOBluetoothDevice
-  hiresbuddy-transport/       executable (ObjC): helper, открывает PSM 0x19 и отдаёт fd
+    HBTransportHelperClient.m launching the helper and receiving the fd (SCM_RIGHTS)
+    HBPrivateAPI.h            declarations of the private CBClassicPeer/IOBluetoothDevice selectors
+  hiresbuddy-transport/       executable (ObjC): helper, opens PSM 0x19 and hands over the fd
     main.m
-  HiResBuddyCore/             Swift: оркестрация
-    RTPPacketizer.swift       RTP-заголовок + LDAC payload header
-    StreamPacer.swift         темп отправки, буфер 250 мс, учёт провалов
-    Streamer.swift            PCM in → encode → pace → socket; качество на лету; статистика
-    AudioCapture.swift        CoreAudio IOProc с устройства «HiRes Buddy», громкость устройства
-    OutputDeviceSwitcher.swift  default output device: сохранить/переключить/вернуть
-    HeadphoneDiscovery.swift  поиск сопряжённых устройств с LDAC (SDP + GET_CAP)
-    SessionController.swift   тумблер: takeover → stream → stop/restore; состояние для UI
+  HiResBuddyCore/             Swift: orchestration
+    RTPPacketizer.swift       RTP header + LDAC payload header
+    StreamPacer.swift         sending pace, 250 ms buffer, drop accounting
+    Streamer.swift            PCM in → encode → pace → socket; quality on the fly; statistics
+    AudioCapture.swift        CoreAudio IOProc from the "HiRes Buddy" device, device volume
+    OutputDeviceSwitcher.swift  default output device: remember/switch/restore
+    HeadphoneDiscovery.swift  finding paired devices with LDAC (SDP + GET_CAP)
+    SessionController.swift   toggle: takeover → stream → stop/restore; state for the UI
   hiresbuddy-cli/             executable (Swift): `play <wav>`, `system`, `probe`
     main.swift
-  HiResBuddy/                 executable (Swift/SwiftUI): menubar-приложение
+  HiResBuddy/                 executable (Swift/SwiftUI): menubar app
     HiResBuddyApp.swift
     PanelView.swift
     Resources/Info.plist
@@ -67,20 +67,20 @@ Tests/
   LDACEncoderTests/ BTStreamTests/ HiResBuddyCoreTests/
 driver/
   BlackHole/                  git submodule (ExistentialAudio/BlackHole)
-  build.sh                    xcodebuild с kDriver_Name="HiRes Buddy", bundle id, 2 ch, 44100,48000,88200,96000
+  build.sh                    xcodebuild with kDriver_Name="HiRes Buddy", bundle id, 2 ch, 44100,48000,88200,96000
   install.sh                  sudo cp → /Library/Audio/Plug-Ins/HAL; restart coreaudiod
 scripts/
-  bundle.sh                   собирает HiResBuddy.app из swift build (app + helper + Info.plist), ad-hoc codesign
+  bundle.sh                   builds HiResBuddy.app from swift build (app + helper + Info.plist), ad-hoc codesign
 ```
 
-Прототип `player/` остаётся как есть (исторический артефакт); новый код его не импортирует.
+The `player/` prototype stays as is (a historical artifact); new code doesn't import it.
 
 ---
 
-### Task 1: Пакет и обёртка кодера LDAC
+### Task 1: Package and LDAC encoder wrapper
 
 **Files:**
-- Create: `Package.swift`, `Sources/CLDAC/module.modulemap`, `Sources/CLDAC/include/ldacBT.h` (символическая ссылка или копия `third_party/libldac/inc/ldacBT.h`), `Sources/CLDAC/*.c` → символические ссылки на `third_party/libldac/src/ldaclib.c`, `ldacBT.c`
+- Create: `Package.swift`, `Sources/CLDAC/module.modulemap`, `Sources/CLDAC/include/ldacBT.h` (a symlink to or copy of `third_party/libldac/inc/ldacBT.h`), `Sources/CLDAC/*.c` → symlinks to `third_party/libldac/src/ldaclib.c`, `ldacBT.c`
 - Create: `Sources/LDACEncoder/LDACEncoder.swift`
 - Test: `Tests/LDACEncoderTests/LDACEncoderTests.swift`
 
@@ -90,21 +90,21 @@ scripts/
   public enum LDACQuality: Int, CaseIterable { case hq = 0, sq = 1, mq = 2 }   // = LDACBT_EQMID_*
   public enum LDACSampleRate: Int { case hz44100 = 44100, hz48000 = 48000, hz88200 = 88200, hz96000 = 96000
       public var avdtpBit: UInt8 }   // 0x20, 0x10, 0x08, 0x04
-  public struct LDACPacket { public let frames: Int; public let bytes: [UInt8] }  // bytes = payload после RTP, БЕЗ 1-байтного заголовка
+  public struct LDACPacket { public let frames: Int; public let bytes: [UInt8] }  // bytes = payload after RTP, WITHOUT the 1-byte header
   public final class LDACEncoder {
       public init(sampleRate: LDACSampleRate, quality: LDACQuality, mtu: Int = 679) throws
-      public var quality: LDACQuality { get set }            // ldacBT_set_eqmid на лету
+      public var quality: LDACQuality { get set }            // ldacBT_set_eqmid on the fly
       public var samplesPerFrame: Int { get }                // 128 @44.1/48, 256 @88.2/96
-      /// interleaved stereo Float32, ровно 128 кадров (256 сэмплов); nil = ещё не накоплен пакет
+      /// interleaved stereo Float32, exactly 128 frames (256 samples); nil = no packet accumulated yet
       public func encode(_ pcm: UnsafeBufferPointer<Float>) throws -> LDACPacket?
       public func flush() throws -> LDACPacket?
-      public static func nominalBitrate(quality: LDACQuality, sampleRate: LDACSampleRate) -> Int // кбит/с: 990/660/330 для 48/96, 909/606/303 для 44.1/88.2
+      public static func nominalBitrate(quality: LDACQuality, sampleRate: LDACSampleRate) -> Int // kbit/s: 990/660/330 for 48/96, 909/606/303 for 44.1/88.2
   }
   ```
-- Примечание: libldac принимает `LDACBT_SMPL_FMT_F32` — PCM отдаём как float без конвертации.
+- Note: libldac accepts `LDACBT_SMPL_FMT_F32` — we hand PCM over as float without conversion.
 
-- [ ] **Step 1: Создать `Package.swift`** с таргетами из структуры файлов (пока только `CLDAC`, `LDACEncoder`, `LDACEncoderTests`; остальные добавляются в своих задачах). `CLDAC` — `cSettings: [.define("_32BIT_FIXED_POINT", to: nil)]` НЕ задавать (на Apple Silicon нужен float-путь). Платформа `.macOS(.v15)`.
-- [ ] **Step 2: Написать падающие тесты**
+- [ ] **Step 1: Create `Package.swift`** with the targets from the file structure (for now only `CLDAC`, `LDACEncoder`, `LDACEncoderTests`; the rest are added in their own tasks). `CLDAC`: do NOT set `cSettings: [.define("_32BIT_FIXED_POINT", to: nil)]` (Apple Silicon needs the float path). Platform `.macOS(.v15)`.
+- [ ] **Step 2: Write the failing tests**
 
 ```swift
 func testEncoderProducesPacketsAtNominalBitrate() throws {
@@ -117,39 +117,39 @@ func testEncoderProducesPacketsAtNominalBitrate() throws {
     let kbps = Double(total * 8) / seconds / 1000
     XCTAssert((900...1000).contains(kbps), "\(kbps)")
 }
-func testQualityChangeMidStreamChangesBitrate() throws  // 500 блоков hq, переключить .mq, 500 блоков — второй сегмент < 400 кбит/с
+func testQualityChangeMidStreamChangesBitrate() throws  // 500 blocks of hq, switch to .mq, 500 blocks — the second segment < 400 kbit/s
 func testNominalBitrateTable()  // hq/48k == 990, hq/44.1k == 909, sq/96k == 660, mq/44.1k == 303
-func testRejectsWrongBlockSize()  // 100 кадров → throws
+func testRejectsWrongBlockSize()  // 100 frames → throws
 ```
 
-- [ ] **Step 3: Запустить `swift test --filter LDACEncoderTests`** — ожидается ошибка компиляции (нет модуля).
-- [ ] **Step 4: Реализовать `LDACEncoder.swift`** по интерфейсу; `encode` вызывает `ldacBT_encode(handle, pcm, &used, out, &wrote, &fn)` и возвращает пакет, когда `wrote > 0`.
+- [ ] **Step 3: Run `swift test --filter LDACEncoderTests`** — a compile error is expected (no module).
+- [ ] **Step 4: Implement `LDACEncoder.swift`** to the interface; `encode` calls `ldacBT_encode(handle, pcm, &used, out, &wrote, &fn)` and returns a packet when `wrote > 0`.
 - [ ] **Step 5: `swift test --filter LDACEncoderTests`** — PASS.
 - [ ] **Step 6: Commit** `feat: SwiftPM package with LDAC encoder wrapper`.
 
 ---
 
-### Task 2: BTStream — AVDTP-парсер и L2CAP-канал
+### Task 2: BTStream — AVDTP parser and L2CAP channel
 
 **Files:**
 - Create: `Sources/BTStream/include/BTStream.h`, `Sources/BTStream/HBPrivateAPI.h`, `Sources/BTStream/HBAVDTP.m`, `Sources/BTStream/HBL2CAPChannel.m`
-- Test: `Tests/BTStreamTests/HBAVDTPTests.m` (XCTest на ObjC)
+- Test: `Tests/BTStreamTests/HBAVDTPTests.m` (XCTest in ObjC)
 
 **Interfaces:**
-- Consumes: ничего.
-- Produces (в `BTStream.h`):
+- Consumes: nothing.
+- Produces (in `BTStream.h`):
   ```objc
   typedef NS_ENUM(uint8_t, HBAVDTPSignal) { HBAVDTPDiscover = 1, HBAVDTPGetCapabilities = 2, HBAVDTPSetConfiguration = 3, HBAVDTPOpen = 6, HBAVDTPStart = 7, HBAVDTPClose = 8, HBAVDTPSuspend = 9, HBAVDTPAbort = 10 };
   @interface HBAVDTPEndpoint : NSObject
   @property uint8_t seid; @property BOOL inUse; @property BOOL isSink;
-  @property BOOL supportsLDAC; @property uint8_t ldacSampleRates; @property uint8_t ldacChannelModes;  // из GET_CAP
+  @property BOOL supportsLDAC; @property uint8_t ldacSampleRates; @property uint8_t ldacChannelModes;  // from GET_CAP
   @end
   @interface HBAVDTP : NSObject
   + (NSData *)command:(HBAVDTPSignal)sig label:(uint8_t)label payload:(NSData *)payload;         // [label<<4|0x00, sig, payload]
   + (NSData *)acceptResponseForCommand:(NSData *)cmd;                                              // [hdr&0xf0|0x02, sig]
   + (BOOL)parseHeader:(NSData *)msg label:(uint8_t *)label messageType:(uint8_t *)type signal:(HBAVDTPSignal *)sig;
   + (NSArray<HBAVDTPEndpoint *> *)parseDiscover:(NSData *)rsp;
-  + (void)parseCapabilities:(NSData *)rsp into:(HBAVDTPEndpoint *)ep;  // ищет category 7, vendor 0x012D codec 0x00AA
+  + (void)parseCapabilities:(NSData *)rsp into:(HBAVDTPEndpoint *)ep;  // looks for category 7, vendor 0x012D codec 0x00AA
   + (NSData *)setConfigurationPayloadForSEID:(uint8_t)acp intSEID:(uint8_t)intSeid ldacSampleRateBit:(uint8_t)sfBit channelModeBit:(uint8_t)cmBit;
   @end
   @protocol HBL2CAPChannelDelegate <NSObject>
@@ -157,20 +157,20 @@ func testRejectsWrongBlockSize()  // 100 кадров → throws
   - (void)channelDidClose:(HBL2CAPChannel *)c;
   @end
   @interface HBL2CAPChannel : NSObject
-  /// Открывает PSM на уже подключённом устройстве через CBClassicPeer (см. HBPrivateAPI.h). completion на main queue.
+  /// Opens the PSM on an already connected device through CBClassicPeer (see HBPrivateAPI.h). completion on the main queue.
   + (void)openPSM:(uint16_t)psm onDevice:(IOBluetoothDevice *)dev completion:(void (^)(HBL2CAPChannel * _Nullable ch, NSInteger code))completion;
-  /// Оборачивает уже готовый сокет (fd от helper).
+  /// Wraps a ready-made socket (fd from the helper).
   - (instancetype)initWithSocketFD:(int)fd name:(NSString *)name;
   @property(weak) id<HBL2CAPChannelDelegate> delegate;
   @property(readonly) int socketFD;
   @property(readonly) uint16_t outgoingMTU;
-  - (BOOL)write:(NSData *)data;   // один write() = один SDU; NO при short write/ошибке
+  - (BOOL)write:(NSData *)data;   // one write() = one SDU; NO on a short write/error
   - (void)close;
   @end
   ```
-- `HBPrivateAPI.h`: `@interface IOBluetoothDevice (HBPriv) - (id)classicPeer; @end` и `@interface HBClassicPeerShim : NSObject - (void)setConnectL2CAPCallback:(void (^)(CBL2CAPChannel *, long))cb; - (id)openL2CAPChannel:(unsigned long)psm; @end`.
+- `HBPrivateAPI.h`: `@interface IOBluetoothDevice (HBPriv) - (id)classicPeer; @end` and `@interface HBClassicPeerShim : NSObject - (void)setConnectL2CAPCallback:(void (^)(CBL2CAPChannel *, long))cb; - (id)openL2CAPChannel:(unsigned long)psm; @end`.
 
-- [ ] **Step 1: Тесты парсера на реальных байтах из прототипа**
+- [ ] **Step 1: Parser tests on real bytes from the prototype**
 
 ```objc
 - (void)testParseDiscoverFromXM4 {   // 12 01 04 08 08 08 0c 08 10 08 14 08 18 08
@@ -186,18 +186,18 @@ func testRejectsWrongBlockSize()  // 100 кадров → throws
     XCTAssertEqualObjects([HBAVDTP setConfigurationPayloadForSEID:3 intSEID:1 ldacSampleRateBit:0x04 channelModeBit:0x01],
                           HEX(@"0c 04 01 00 07 0a 00 ff 2d 01 00 00 aa 00 04 01"));
 }
-- (void)testCommandAndAcceptFraming   // command:Discover label:1 → "10 01"; accept для "00 0d" (delay report cmd, label 0) → "02 0d"
+- (void)testCommandAndAcceptFraming   // command:Discover label:1 → "10 01"; accept for "00 0d" (delay report cmd, label 0) → "02 0d"
 - (void)testParseHeaderRejectIs0x03   // "73 01 31" → type 3, sig 1
 ```
 
-- [ ] **Step 2: `swift test --filter HBAVDTPTests`** — FAIL (нет модуля).
-- [ ] **Step 3: Реализовать `HBAVDTP.m` и `HBL2CAPChannel.m`.** Канал: перенос `Chan` из `player/ldacplay.m` (NSStream на `inputStream`/`outputStream` для чтения; запись — `write(socketFD)`), открытие — перенос `openSignalingOn:` (peer callback → completion). `initWithSocketFD:` строит `NSInputStream` через `CFStreamCreatePairWithSocket`.
+- [ ] **Step 2: `swift test --filter HBAVDTPTests`** — FAIL (no module).
+- [ ] **Step 3: Implement `HBAVDTP.m` and `HBL2CAPChannel.m`.** The channel: port `Chan` from `player/ldacplay.m` (NSStream on `inputStream`/`outputStream` for reading; writing is `write(socketFD)`); opening: port `openSignalingOn:` (peer callback → completion). `initWithSocketFD:` builds the `NSInputStream` through `CFStreamCreatePairWithSocket`.
 - [ ] **Step 4: `swift test --filter HBAVDTPTests`** — PASS.
 - [ ] **Step 5: Commit** `feat(BTStream): AVDTP codec and CoreBluetooth-direct L2CAP channel`.
 
 ---
 
-### Task 3: Helper транспортного канала и его клиент
+### Task 3: Transport channel helper and its client
 
 **Files:**
 - Create: `Sources/hiresbuddy-transport/main.m`, `Sources/hiresbuddy-transport/Info.plist` (NSBluetoothAlwaysUsageDescription), `Sources/BTStream/HBTransportHelperClient.m`
@@ -208,15 +208,15 @@ func testRejectsWrongBlockSize()  // 100 кадров → throws
 - Produces:
   ```objc
   @interface HBTransportHelperClient : NSObject
-  - (instancetype)initWithHelperURL:(NSURL *)helper;     // по умолчанию: Bundle.main.executableURL.deletingLastPathComponent + "hiresbuddy-transport"
-  /// Запускает helper (stdin pipe, unix socket /tmp/hiresbuddy-<pid>.sock), шлёт "OPEN <addr> <psm>\n", ждёт fd. completion на main.
+  - (instancetype)initWithHelperURL:(NSURL *)helper;     // default: Bundle.main.executableURL.deletingLastPathComponent + "hiresbuddy-transport"
+  /// Launches the helper (stdin pipe, unix socket /tmp/hiresbuddy-<pid>.sock), sends "OPEN <addr> <psm>\n", waits for the fd. completion on main.
   - (void)openTransportForAddress:(NSString *)addr psm:(uint16_t)psm completion:(void (^)(int fd, NSInteger code))completion;
-  - (void)terminate;   // убивает helper → канал закрывается
+  - (void)terminate;   // kills the helper → the channel closes
   @end
   ```
-- Протокол helper: stdin строка `OPEN <addr> <psm>`; helper открывает канал через `HBL2CAPChannel`, подключается к unix-сокету из argv[1], шлёт 1 байт (1=ok,0=fail) + SCM_RIGHTS с fd; живёт, пока stdin не закроется (держит `CBL2CAPChannel`).
+- Helper protocol: a stdin line `OPEN <addr> <psm>`; the helper opens the channel through `HBL2CAPChannel`, connects to the unix socket from argv[1], sends 1 byte (1=ok,0=fail) + SCM_RIGHTS with the fd; it lives until stdin closes (it holds the `CBL2CAPChannel`).
 
-- [ ] **Step 1: Тест передачи fd без Bluetooth** — `HBTransportHelperClient` с `helperURL` на тестовый скрипт `Tests/BTStreamTests/fake-helper.sh`, который по `OPEN` подключается к сокету и шлёт fd от `/dev/null` (реализовать fake-helper как маленький ObjC/Swift-executable таргет `fake-transport` в Tests, т.к. shell не умеет SCM_RIGHTS):
+- [ ] **Step 1: Test passing the fd without Bluetooth** — `HBTransportHelperClient` with `helperURL` pointing at the test script `Tests/BTStreamTests/fake-helper.sh`, which on `OPEN` connects to the socket and sends an fd of `/dev/null` (implement fake-helper as a small ObjC/Swift executable target `fake-transport` in Tests, since the shell can't do SCM_RIGHTS):
 
 ```objc
 - (void)testReceivesFileDescriptorFromHelper {
@@ -226,17 +226,17 @@ func testRejectsWrongBlockSize()  // 100 кадров → throws
         struct stat st; XCTAssertEqual(fstat(fd, &st), 0); [e fulfill]; }];
     [self waitForExpectationsWithTimeout:5 handler:nil];
 }
-- (void)testHelperFailureReportsCode   // fake-helper с env FAKE_FAIL=24 → fd == -1, code == 24
+- (void)testHelperFailureReportsCode   // fake-helper with env FAKE_FAIL=24 → fd == -1, code == 24
 ```
 
-- [ ] **Step 2: Запустить** — FAIL.
-- [ ] **Step 3: Реализовать helper и клиент** (перенос `spawnHelper`/`requestTransport`/`runTransportHelper` из прототипа, адрес и PSM — из команды, не из константы).
-- [ ] **Step 4: Запустить** — PASS.
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement the helper and the client** (port `spawnHelper`/`requestTransport`/`runTransportHelper` from the prototype; the address and PSM come from the command, not from a constant).
+- [ ] **Step 4: Run** — PASS.
 - [ ] **Step 5: Commit** `feat(BTStream): transport helper process with SCM_RIGHTS handover`.
 
 ---
 
-### Task 4: AVDTP-сессия, пакетизация и темп
+### Task 4: AVDTP session, packetization and pacing
 
 **Files:**
 - Create: `Sources/BTStream/HBAVDTPSession.m`, `Sources/HiResBuddyCore/RTPPacketizer.swift`, `Sources/HiResBuddyCore/StreamPacer.swift`
@@ -254,66 +254,66 @@ func testRejectsWrongBlockSize()  // 100 кадров → throws
   - (instancetype)initWithDevice:(IOBluetoothDevice *)dev helper:(HBTransportHelperClient *)helper;
   @property(weak) id<HBAVDTPSessionDelegate> delegate;
   @property(readonly) HBSessionState state;
-  @property(readonly) int transportFD;               // валиден в Streaming/Suspended
+  @property(readonly) int transportFD;               // valid in Streaming/Suspended
   @property(readonly) uint16_t transportMTU;
   @property(readonly) uint8_t negotiatedSampleRateBit;
-  /// Полный путь до Streaming: takeover при необходимости (closeConnection → openPSM с ретраями 8×2 с), discover, конфиг LDAC, open, transport, start.
+  /// The full path to Streaming: takeover if needed (closeConnection → openPSM with 8×2 s retries), discover, LDAC config, open, transport, start.
   - (void)startWithSampleRateBit:(uint8_t)sfBit;
   - (void)suspend; - (void)resume;
-  /// SUSPEND+CLOSE, закрыть каналы, terminate helper, затем [dev closeConnection] + [dev openConnection:] чтобы macOS вернула A2DP.
+  /// SUSPEND+CLOSE, close the channels, terminate the helper, then [dev closeConnection] + [dev openConnection:] so that macOS brings A2DP back.
   - (void)stopAndRestoreSystemAudio;
   @end
   ```
   ```swift
   public struct RTPPacketizer {
       public init(ssrc: UInt32 = 1, payloadType: UInt8 = 0x60)
-      public mutating func packet(for p: LDACPacket, timestamp: UInt32) -> [UInt8]   // 12-байт RTP + [frames&0x0f] + bytes; seq++
+      public mutating func packet(for p: LDACPacket, timestamp: UInt32) -> [UInt8]   // 12-byte RTP + [frames&0x0f] + bytes; seq++
       public private(set) var sequence: UInt16
   }
   public final class StreamPacer {
       public init(sampleRate: Int, samplesPerFrame: Int, leadSeconds: Double = 0.25, now: @escaping () -> Double)
       public func start()
-      /// Возвращает true, если пакет пора отправлять. Если отставание > 2×lead — сбрасывает учёт и инкрементирует dropEvents.
+      /// Returns true when it is time to send a packet. If behind by > 2×lead, resets the accounting and increments dropEvents.
       public func shouldSend(framesAlreadySent: Int) -> Bool
       public private(set) var dropEvents: Int
   }
   ```
-- Правила сессии (из прототипа): stray reject (`type 3`) в Streaming — игнорировать; команда от стока (type 0, например Delay Report 0x0d) — отвечать accept; закрытие сигнального канала в Streaming → `Failed` с ошибкой `HBErrorSinkDisconnected`.
+- Session rules (from the prototype): a stray reject (`type 3`) in Streaming — ignore; a command from the sink (type 0, e.g. Delay Report 0x0d) — reply with accept; the signaling channel closing in Streaming → `Failed` with the error `HBErrorSinkDisconnected`.
 
-- [ ] **Step 1: Тесты сессии через фейковый канал** — в `HBAVDTPSession` добавить инициализатор для тестов `initWithSignalingChannel:(HBL2CAPChannel *)sig transportProvider:(void(^)(void(^)(int fd)))provider`, где фейковый `HBL2CAPChannel`-наследник записывает отправленное и позволяет тесту «ответить»:
+- [ ] **Step 1: Session tests through a fake channel** — add a test initializer to `HBAVDTPSession`, `initWithSignalingChannel:(HBL2CAPChannel *)sig transportProvider:(void(^)(void(^)(int fd)))provider`, where a fake `HBL2CAPChannel` subclass records what was sent and lets the test "reply":
 
 ```objc
-- (void)testHappyPathReachesStreaming {   // discover rsp → getcap×3 (SBC, AAC, LDAC из прототипа) → setconf accept → open accept → provider даёт fd → start accept
+- (void)testHappyPathReachesStreaming {   // discover rsp → getcap×3 (SBC, AAC, LDAC from the prototype) → setconf accept → open accept → provider gives the fd → start accept
     [session startWithSampleRateBit:0x10]; [fake reply:HEX(@"12 01 04 08 08 08 0c 08 10 08 14 08 18 08")]; ...
     XCTAssertEqual(session.state, HBSessionStreaming); XCTAssertEqual(fake.sent.lastObject.bytes[1], HBAVDTPStart);
 }
-- (void)testStrayRejectWhileStreamingIsIgnored      // после Streaming: reply "73 01 31" → state остаётся Streaming
+- (void)testStrayRejectWhileStreamingIsIgnored      // after Streaming: reply "73 01 31" → state stays Streaming
 - (void)testSinkCommandIsAccepted                     // reply "00 0d ..." → sent.lastObject == "02 0d"
-- (void)testSinkDisconnectStopsStreamAndReports      // fake закрывает сигнальный канал → Failed, error.code == HBErrorSinkDisconnected
-- (void)testStopSendsSuspendCloseAndReconnects       // stopAndRestoreSystemAudio → sent содержит Suspend, Close; вызван restore-hook (инжектируемый блок, по умолчанию close/openConnection)
-- (void)testNoLDACEndpointFails                       // getcap только SBC/AAC → Failed, HBErrorNoLDAC
+- (void)testSinkDisconnectStopsStreamAndReports      // fake closes the signaling channel → Failed, error.code == HBErrorSinkDisconnected
+- (void)testStopSendsSuspendCloseAndReconnects       // stopAndRestoreSystemAudio → sent contains Suspend, Close; the restore hook is called (an injectable block, close/openConnection by default)
+- (void)testNoLDACEndpointFails                       // getcap has only SBC/AAC → Failed, HBErrorNoLDAC
 ```
 
-- [ ] **Step 2: Тесты пакетизатора и пейсера**
+- [ ] **Step 2: Packetizer and pacer tests**
 
 ```swift
-func testRTPHeaderMatchesPrototype() {   // seq 0, ts 0, ssrc 1, pt 0x60 → 80 60 00 00 00 00 00 00 00 00 00 01, затем frames-байт
+func testRTPHeaderMatchesPrototype() {   // seq 0, ts 0, ssrc 1, pt 0x60 → 80 60 00 00 00 00 00 00 00 00 00 01, then the frames byte
     var p = RTPPacketizer(); let out = p.packet(for: LDACPacket(frames: 2, bytes: [0xAA]), timestamp: 0)
     XCTAssertEqual(Array(out.prefix(12)), [0x80,0x60,0,0, 0,0,0,0, 0,0,0,1]); XCTAssertEqual(out[12], 2); XCTAssertEqual(out[13], 0xAA); XCTAssertEqual(p.sequence, 1)
 }
-func testPacerKeepsLead()            // now=0: отправляет пока sent*spf/sr < 0.25; затем false
-func testPacerDropsWhenBehind()      // now скачет на +1.0 с при 0 отправленных → dropEvents == 1, затем shouldSend true
-func testSetQualityMidStreamKeepsFrameContinuity()  // в HiResBuddyCoreTests: Streamer-уровень (Task 5) — перенести туда, здесь только заглушка-ссылка
+func testPacerKeepsLead()            // now=0: sends while sent*spf/sr < 0.25; then false
+func testPacerDropsWhenBehind()      // now jumps by +1.0 s with 0 sent → dropEvents == 1, then shouldSend true
+func testSetQualityMidStreamKeepsFrameContinuity()  // in HiResBuddyCoreTests: Streamer level (Task 5) — move it there, only a placeholder reference here
 ```
 
-- [ ] **Step 3: Запустить оба набора** — FAIL.
-- [ ] **Step 4: Реализовать** `HBAVDTPSession.m` (перенос `handleSig`/`start`/`channelOpened`/retries из прототипа в явный state machine), `RTPPacketizer.swift`, `StreamPacer.swift`.
-- [ ] **Step 5: Запустить** — PASS.
+- [ ] **Step 3: Run both suites** — FAIL.
+- [ ] **Step 4: Implement** `HBAVDTPSession.m` (port `handleSig`/`start`/`channelOpened`/retries from the prototype into an explicit state machine), `RTPPacketizer.swift`, `StreamPacer.swift`.
+- [ ] **Step 5: Run** — PASS.
 - [ ] **Step 6: Commit** `feat: AVDTP session state machine, RTP packetizer, stream pacer`.
 
 ---
 
-### Task 5: Streamer + CLI `play` (сквозная проверка на XM4)
+### Task 5: Streamer + CLI `play` (end-to-end check on the XM4)
 
 **Files:**
 - Create: `Sources/HiResBuddyCore/Streamer.swift`, `Sources/hiresbuddy-cli/main.swift`, `Sources/hiresbuddy-cli/Info.plist`
@@ -324,75 +324,75 @@ func testSetQualityMidStreamKeepsFrameContinuity()  // в HiResBuddyCoreTests: S
 - Produces:
   ```swift
   public struct StreamStats: Sendable { public var packets: Int; public var dropEvents: Int; public var bitrateKbps: Int; public var sampleRate: Int; public var quality: LDACQuality; public var uptime: TimeInterval; public var bufferSeconds: Double }
-  public protocol PCMSource: AnyObject { func start(_ sink: @escaping (UnsafeBufferPointer<Float>) -> Void); func stop() }   // interleaved stereo float, любые размеры блоков
+  public protocol PCMSource: AnyObject { func start(_ sink: @escaping (UnsafeBufferPointer<Float>) -> Void); func stop() }   // interleaved stereo float, any block sizes
   @MainActor public final class Streamer {
       public init(session: HBAVDTPSession, sampleRate: LDACSampleRate, quality: LDACQuality)
-      public var quality: LDACQuality { get set }       // на лету
-      public var gain: Float { get set }                // 0…1, применяется к PCM перед кодером
+      public var quality: LDACQuality { get set }       // on the fly
+      public var gain: Float { get set }                // 0…1, applied to the PCM before the encoder
       public private(set) var stats: StreamStats
-      public var onStats: ((StreamStats) -> Void)?       // раз в 1 с
-      public func start(source: PCMSource) throws        // session.startWithSampleRateBit → по Streaming запускает source
+      public var onStats: ((StreamStats) -> Void)?       // once every 1 s
+      public func start(source: PCMSource) throws        // session.startWithSampleRateBit → on Streaming, starts the source
       public func stop()                                 // source.stop, session.stopAndRestoreSystemAudio
   }
   ```
-  Внутри: блоки от источника режутся на 128 кадров через накопительный буфер; `write(session.transportFD)` в отдельной `DispatchQueue(label: "stream", qos: .userInteractive)`; таймер 4 мс как в прототипе.
-- CLI: `hiresbuddy-cli play <wav> [--addr xx-..] [--quality hq|sq|mq]` (WAV-источник, реализует `PCMSource` чтением файла с реальным темпом), `hiresbuddy-cli probe` (Task 6).
+  Inside: blocks from the source are cut into 128 frames through an accumulating buffer; `write(session.transportFD)` in a separate `DispatchQueue(label: "stream", qos: .userInteractive)`; a 4 ms timer as in the prototype.
+- CLI: `hiresbuddy-cli play <wav> [--addr xx-..] [--quality hq|sq|mq]` (a WAV source that implements `PCMSource` by reading the file at its real pace), `hiresbuddy-cli probe` (Task 6).
 
-- [ ] **Step 1: Тесты Streamer с фейковой сессией (без BT)** — `HBAVDTPSession` подменяется наследником, у которого `transportFD` = один конец `socketpair`, а `startWithSampleRateBit:` сразу переводит в Streaming:
+- [ ] **Step 1: Streamer tests with a fake session (no BT)** — `HBAVDTPSession` is replaced by a subclass whose `transportFD` = one end of a `socketpair`, and whose `startWithSampleRateBit:` moves to Streaming at once:
 
 ```swift
-func testStreamsPacketsToTransportFD()                // 1 с синуса → на другом конце socketpair читаем ≥ 150 пакетов с заголовком 80 60
-func testSetQualityMidStreamKeepsFrameContinuity()     // переключить hq→mq на 0.5 с: seq монотонна без разрывов, bitrate в stats упал
-func testGainIsAppliedBeforeEncode()                  // gain 0 → кодер получает тишину (проверка через инжектируемый энкодер-шпион)
-func testStatsReportBitrateWithinTolerance()          // hq/48k: 900…1000 кбит/с через 2 с
+func testStreamsPacketsToTransportFD()                // 1 s of sine → at the other end of the socketpair we read ≥ 150 packets with the header 80 60
+func testSetQualityMidStreamKeepsFrameContinuity()     // switch hq→mq at 0.5 s: seq is monotonic with no gaps, bitrate in stats fell
+func testGainIsAppliedBeforeEncode()                  // gain 0 → the encoder gets silence (checked through an injectable spy encoder)
+func testStatsReportBitrateWithinTolerance()          // hq/48k: 900…1000 kbit/s after 2 s
 ```
 
-- [ ] **Step 2: Запустить** — FAIL.
-- [ ] **Step 3: Реализовать `Streamer.swift` и CLI `play`.**
-- [ ] **Step 4: Запустить тесты** — PASS.
-- [ ] **Step 5: Ручная проверка на XM4:** `swift build && .build/debug/hiresbuddy-cli play player/../media/track.wav --addr <XM4> --quality sq` (бинарь должен иметь Info.plist с NSBluetoothAlwaysUsageDescription — через `-Xlinker -sectcreate` в `linkerSettings` таргета). Ожидается: звук в наушниках, в консоли статистика раз в секунду, Ctrl-C → наушники возвращаются в системный AAC (проверить `system_profiler SPBluetoothDataType | grep -A8 WH-1000 | grep Services` содержит A2DP).
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement `Streamer.swift` and the CLI `play`.**
+- [ ] **Step 4: Run the tests** — PASS.
+- [ ] **Step 5: Manual check on the XM4:** `swift build && .build/debug/hiresbuddy-cli play player/../media/track.wav --addr <XM4> --quality sq` (the binary must have an Info.plist with NSBluetoothAlwaysUsageDescription — through `-Xlinker -sectcreate` in the target's `linkerSettings`). Expected: sound in the headphones, statistics in the console once a second, Ctrl-C → the headphones return to the system's AAC (check that `system_profiler SPBluetoothDataType | grep -A8 WH-1000 | grep Services` contains A2DP).
 - [ ] **Step 6: Commit** `feat: Streamer and hiresbuddy-cli play — end-to-end LDAC playback`.
 
 ---
 
-### Task 6: Поиск наушников с LDAC и переключение устройства вывода
+### Task 6: Finding headphones with LDAC and switching the output device
 
 **Files:**
 - Create: `Sources/HiResBuddyCore/HeadphoneDiscovery.swift`, `Sources/HiResBuddyCore/OutputDeviceSwitcher.swift`
-- Modify: `Sources/hiresbuddy-cli/main.swift` (команда `probe`)
+- Modify: `Sources/hiresbuddy-cli/main.swift` (the `probe` command)
 - Test: `Tests/HiResBuddyCoreTests/OutputDeviceSwitcherTests.swift`
 
 **Interfaces:**
 - Produces:
   ```swift
-  public struct Headphones: Identifiable, Hashable { public let id: String /* addr xx-xx-.. */; public let name: String; public let isConnected: Bool; public let ldacSampleRates: UInt8? /* nil = ещё не опрошены */ }
+  public struct Headphones: Identifiable, Hashable { public let id: String /* addr xx-xx-.. */; public let name: String; public let isConnected: Bool; public let ldacSampleRates: UInt8? /* nil = not queried yet */ }
   public enum HeadphoneDiscovery {
-      public static func pairedA2DPDevices() -> [Headphones]     // IOBluetoothDevice.pairedDevices с SDP-сервисом 0x110B
-      public static func probeLDAC(_ h: Headphones) async -> Headphones   // открывает сигнальный канал, DISCOVER+GET_CAP, закрывает; только если isConnected
+      public static func pairedA2DPDevices() -> [Headphones]     // IOBluetoothDevice.pairedDevices with SDP service 0x110B
+      public static func probeLDAC(_ h: Headphones) async -> Headphones   // opens the signaling channel, DISCOVER+GET_CAP, closes it; only if isConnected
   }
   public final class OutputDeviceSwitcher {
       public init()
       public func deviceID(named name: String) -> AudioDeviceID?
       public func current() -> AudioDeviceID
-      public func switchTo(_ id: AudioDeviceID) throws       // запоминает previous при первом вызове
-      public func restore() throws                           // возвращает previous, если тот ещё существует; иначе no-op
+      public func switchTo(_ id: AudioDeviceID) throws       // remembers previous on the first call
+      public func restore() throws                           // puts previous back if it still exists; otherwise a no-op
   }
   ```
 
-- [ ] **Step 1: Тест switcher** (реальная CoreAudio, без драйвера): `testSwitchToCurrentAndRestoreIsNoop` — `switchTo(current())`, `restore()` не бросает, `current()` не изменился. `testUnknownNameReturnsNil`.
-- [ ] **Step 2: Запустить** — FAIL. **Step 3: Реализовать** (`kAudioHardwarePropertyDefaultOutputDevice`, `kAudioObjectPropertyName`). **Step 4: PASS.**
-- [ ] **Step 5: `hiresbuddy-cli probe`** печатает сопряжённые A2DP-устройства и для подключённых — поддержку LDAC и частоты. Ручная проверка на XM4: строка `WH-1000XM4 94-db-… connected LDAC 44.1/48/88.2/96`.
+- [ ] **Step 1: Switcher test** (real CoreAudio, no driver): `testSwitchToCurrentAndRestoreIsNoop` — `switchTo(current())`, `restore()` doesn't throw, `current()` hasn't changed. `testUnknownNameReturnsNil`.
+- [ ] **Step 2: Run** — FAIL. **Step 3: Implement** (`kAudioHardwarePropertyDefaultOutputDevice`, `kAudioObjectPropertyName`). **Step 4: PASS.**
+- [ ] **Step 5: `hiresbuddy-cli probe`** prints the paired A2DP devices and, for connected ones, LDAC support and sample rates. Manual check on the XM4: the line `WH-1000XM4 94-db-… connected LDAC 44.1/48/88.2/96`.
 - [ ] **Step 6: Commit** `feat: LDAC headphone discovery and default output switcher`.
 
 ---
 
-### Task 7: Драйвер «HiRes Buddy» и захват PCM
+### Task 7: "HiRes Buddy" driver and PCM capture
 
 **Files:**
 - Create: `driver/build.sh`, `driver/install.sh`, `driver/uninstall.sh`, git submodule `driver/BlackHole`
 - Create: `Sources/HiResBuddyCore/AudioCapture.swift`
-- Modify: `Sources/hiresbuddy-cli/main.swift` (команда `system`)
-- Test: `Tests/HiResBuddyCoreTests/AudioCaptureTests.swift` (пропускается, если устройства нет)
+- Modify: `Sources/hiresbuddy-cli/main.swift` (the `system` command)
+- Test: `Tests/HiResBuddyCoreTests/AudioCaptureTests.swift` (skipped if the device isn't there)
 
 **Interfaces:**
 - Produces:
@@ -400,24 +400,24 @@ func testStatsReportBitrateWithinTolerance()          // hq/48k: 900…1000 кб
   public final class AudioCapture: PCMSource {
       public static let deviceName = "HiRes Buddy"
       public init(deviceName: String = AudioCapture.deviceName, sampleRate: Int) throws   // throws HBError.deviceNotInstalled
-      public func start(_ sink: @escaping (UnsafeBufferPointer<Float>) -> Void)   // AudioDeviceCreateIOProcID на input-стороне; блоки как даёт HAL
+      public func start(_ sink: @escaping (UnsafeBufferPointer<Float>) -> Void)   // AudioDeviceCreateIOProcID on the input side; blocks as the HAL gives them
       public func stop()
-      public var deviceVolume: Float { get }    // kAudioDevicePropertyVolumeScalar output scope; если нет свойства — 1.0
-      public func onVolumeChange(_ f: @escaping (Float) -> Void)   // listener на свойство
+      public var deviceVolume: Float { get }    // kAudioDevicePropertyVolumeScalar output scope; 1.0 if there is no such property
+      public func onVolumeChange(_ f: @escaping (Float) -> Void)   // listener on the property
   }
   ```
-- `driver/build.sh`: `xcodebuild -project driver/BlackHole/BlackHole.xcodeproj -configuration Release PRODUCT_BUNDLE_IDENTIFIER=dev.hiresbuddy.driver GCC_PREPROCESSOR_DEFINITIONS='$GCC_PREPROCESSOR_DEFINITIONS kDriver_Name=\"HiResBuddy\" kPlugIn_BundleID=\"dev.hiresbuddy.driver\" kDevice_Name=\"HiRes Buddy\" kNumber_Of_Channels=2 kSampleRates=44100,48000,88200,96000 kDevice2_IsHidden=true'` → `build/HiResBuddy.driver`. Если в текущем BlackHole громкость не поддерживается (нет `kEnableVolumeControl`/аналога) — оставить `deviceVolume` на 1.0 и зафиксировать это в README как известное ограничение (этап 2).
+- `driver/build.sh`: `xcodebuild -project driver/BlackHole/BlackHole.xcodeproj -configuration Release PRODUCT_BUNDLE_IDENTIFIER=dev.hiresbuddy.driver GCC_PREPROCESSOR_DEFINITIONS='$GCC_PREPROCESSOR_DEFINITIONS kDriver_Name=\"HiResBuddy\" kPlugIn_BundleID=\"dev.hiresbuddy.driver\" kDevice_Name=\"HiRes Buddy\" kNumber_Of_Channels=2 kSampleRates=44100,48000,88200,96000 kDevice2_IsHidden=true'` → `build/HiResBuddy.driver`. If the current BlackHole doesn't support volume (no `kEnableVolumeControl` or equivalent), leave `deviceVolume` at 1.0 and record that in the README as a known limitation (stage 2).
 - `driver/install.sh`: `sudo cp -R build/HiResBuddy.driver /Library/Audio/Plug-Ins/HAL/ && sudo killall -9 coreaudiod`.
 
-- [ ] **Step 1: Добавить submodule** `git submodule add https://github.com/ExistentialAudio/BlackHole driver/BlackHole`, написать `build.sh`, собрать, `install.sh`. Проверка: `system_profiler SPAudioDataType | grep -A3 "HiRes Buddy"` показывает устройство с input и output.
-- [ ] **Step 2: Тест захвата** — `testCaptureDeliversSilenceWhenNothingPlays`: если устройство есть — за 0.5 с приходит ≥ 1 блок, все сэмплы == 0; иначе `XCTSkip`.
-- [ ] **Step 3: FAIL → реализовать `AudioCapture.swift` → PASS.**
-- [ ] **Step 4: `hiresbuddy-cli system --addr <XM4> --quality sq`**: switcher переключает default output на «HiRes Buddy», стример берёт PCM из `AudioCapture`, при Ctrl-C — `restore()` + `stopAndRestoreSystemAudio`. Ручная проверка: VOX играет FLAC → слышно в наушниках по LDAC; клавиши громкости Mac меняют громкость (если драйвер отдаёт volume); Ctrl-C → звук возвращается на прежний выход, наушники снова в AAC.
+- [ ] **Step 1: Add the submodule** `git submodule add https://github.com/ExistentialAudio/BlackHole driver/BlackHole`, write `build.sh`, build, `install.sh`. Check: `system_profiler SPAudioDataType | grep -A3 "HiRes Buddy"` shows a device with input and output.
+- [ ] **Step 2: Capture test** — `testCaptureDeliversSilenceWhenNothingPlays`: if the device is there, ≥ 1 block arrives within 0.5 s and all samples == 0; otherwise `XCTSkip`.
+- [ ] **Step 3: FAIL → implement `AudioCapture.swift` → PASS.**
+- [ ] **Step 4: `hiresbuddy-cli system --addr <XM4> --quality sq`**: the switcher sets the default output to "HiRes Buddy", the streamer takes PCM from `AudioCapture`, on Ctrl-C — `restore()` + `stopAndRestoreSystemAudio`. Manual check: VOX plays FLAC → it is heard in the headphones over LDAC; the Mac's volume keys change the volume (if the driver exposes volume); Ctrl-C → the sound returns to the previous output, the headphones are in AAC again.
 - [ ] **Step 5: Commit** `feat: HiRes Buddy virtual device (BlackHole fork) and system audio capture`.
 
 ---
 
-### Task 8: SessionController и menubar-приложение
+### Task 8: SessionController and the menubar app
 
 **Files:**
 - Create: `Sources/HiResBuddyCore/SessionController.swift`, `Sources/HiResBuddy/HiResBuddyApp.swift`, `Sources/HiResBuddy/PanelView.swift`, `Sources/HiResBuddy/Resources/Info.plist` (LSUIElement=true, NSBluetoothAlwaysUsageDescription), `scripts/bundle.sh`
@@ -431,7 +431,7 @@ func testStatsReportBitrateWithinTolerance()          // hq/48k: 900…1000 кб
       public enum Phase: Equatable { case off, connecting, streaming, stopping, error(String) }
       @Published public private(set) var phase: Phase
       @Published public var headphones: [Headphones]; @Published public var selected: Headphones?   // persist: UserDefaults "headphoneAddress"
-      @Published public var quality: LDACQuality            // persist: "defaultQuality"; при streaming → streamer.quality
+      @Published public var quality: LDACQuality            // persist: "defaultQuality"; when streaming → streamer.quality
       @Published public private(set) var stats: StreamStats?
       public var canEnable: Bool { selected?.isConnected == true && driverInstalled }
       public var driverInstalled: Bool
@@ -440,28 +440,28 @@ func testStatsReportBitrateWithinTolerance()          // hq/48k: 900…1000 кб
       public func refreshHeadphones() async
   }
   ```
-- Панель (`PanelView`): заголовок с именем и статусом; `Toggle("Hi-Res (LDAC)")` привязан к `setEnabled`, disabled если `!canEnable` с подсказкой «Подключите наушники с LDAC» / «Установите драйвер» и кнопкой «Установить драйвер…» (запускает `driver/install.sh` через `osascript … with administrator privileges`); `Picker` 990/660/330 (segmented), подписи битрейта по `LDACEncoder.nominalBitrate`; статистика: «LDAC · 48 kHz · 660 kbps», пакеты, провалы, аптайм, буфер; `Picker` устройств; кнопка «Выход» (вызывает `setEnabled(false)` перед `NSApp.terminate`). `MenuBarExtra("HiRes Buddy", systemImage: "headphones")` со стилем `.window`.
-- `scripts/bundle.sh`: `swift build -c release`; собирает `build/HiResBuddy.app/Contents/{MacOS/HiResBuddy, MacOS/hiresbuddy-transport, Info.plist}`; `codesign --force --sign - --deep`.
+- Panel (`PanelView`): a header with the name and status; `Toggle("Hi-Res (LDAC)")` bound to `setEnabled`, disabled if `!canEnable` with the hint "Connect headphones with LDAC" / "Install the driver" and an "Install Driver…" button (runs `driver/install.sh` through `osascript … with administrator privileges`); a 990/660/330 `Picker` (segmented), bitrate labels from `LDACEncoder.nominalBitrate`; statistics: "LDAC · 48 kHz · 660 kbps", packets, drops, uptime, buffer; a device `Picker`; a "Quit" button (calls `setEnabled(false)` before `NSApp.terminate`). `MenuBarExtra("HiRes Buddy", systemImage: "headphones")` with the `.window` style.
+- `scripts/bundle.sh`: `swift build -c release`; assembles `build/HiResBuddy.app/Contents/{MacOS/HiResBuddy, MacOS/hiresbuddy-transport, Info.plist}`; `codesign --force --sign - --deep`.
 
-- [ ] **Step 1: Тесты контроллера с фейками** (session/capture инжектируются):
+- [ ] **Step 1: Controller tests with fakes** (session/capture are injected):
 
 ```swift
-func testNoDeviceDisablesToggle()                    // headphones == [] → canEnable false; setEnabled(true) не меняет phase
-func testEnableSwitchesOutputAndStartsStream()       // phase: connecting → streaming; switcher.switchTo вызван с id «HiRes Buddy»
-func testDisableRestoresOutputAndSystemAudio()       // phase off; switcher.restore вызван; session.stop вызван
-func testSessionFailureGoesToErrorAndRestores()      // фейк сессии шлёт Failed(SinkDisconnected) → phase == .error, restore вызван
+func testNoDeviceDisablesToggle()                    // headphones == [] → canEnable false; setEnabled(true) doesn't change phase
+func testEnableSwitchesOutputAndStartsStream()       // phase: connecting → streaming; switcher.switchTo called with the id of "HiRes Buddy"
+func testDisableRestoresOutputAndSystemAudio()       // phase off; switcher.restore called; session.stop called
+func testSessionFailureGoesToErrorAndRestores()      // the fake session sends Failed(SinkDisconnected) → phase == .error, restore called
 func testQualityChangePropagatesWhileStreaming()
 ```
 
-- [ ] **Step 2: FAIL → реализовать контроллер → PASS.**
-- [ ] **Step 3: Реализовать приложение и `bundle.sh`.** Запуск: `scripts/bundle.sh && open build/HiResBuddy.app`.
-- [ ] **Step 4: Ручная проверка на XM4** (это приёмка этапа): иконка в строке меню; выбрать XM4; тумблер → наушники переподключаются, VOX играет в LDAC; переключить 990/660/330 во время трека — без обрыва, битрейт в панели обновился; выключить тумблер → VOX продолжает играть в прежний выход, наушники в AAC (`Services` содержит A2DP); Выход из приложения во время потока → то же самое.
-- [ ] **Step 5: Обновить README** (сборка драйвера, бандла, статус «этап 1»), **Commit** `feat: HiRes Buddy menu bar app — LDAC toggle, quality, stream stats`, push.
+- [ ] **Step 2: FAIL → implement the controller → PASS.**
+- [ ] **Step 3: Implement the app and `bundle.sh`.** Launch: `scripts/bundle.sh && open build/HiResBuddy.app`.
+- [ ] **Step 4: Manual check on the XM4** (this is the stage's acceptance): the icon in the menu bar; pick the XM4; toggle → the headphones reconnect, VOX plays in LDAC; switch 990/660/330 during a track — no break, the bitrate in the panel updated; switch the toggle off → VOX keeps playing to the previous output, the headphones are in AAC (`Services` contains A2DP); quitting the app during a stream → the same.
+- [ ] **Step 5: Update the README** (building the driver and the bundle, the "stage 1" status), **Commit** `feat: HiRes Buddy menu bar app — LDAC toggle, quality, stream stats`, push.
 
 ---
 
-## Самопроверка
+## Self-check
 
-- Спека, этап 1: тумблер (Task 8), виртуальное устройство (Task 7), любой плеер → LDAC (Task 7/8), качество на лету (Task 1/5/8), статус потока (Task 5/8), выбор устройства (Task 6/8), возврат системного A2DP (Task 4/8), громкость Mac (Task 7, с оговоркой про поддержку в BlackHole). Авто-режим, следование за частотой, aptX HD, AVRCP, Control Center — вне этого плана по решению scope.
-- Имена: `HBAVDTPSession.stopAndRestoreSystemAudio` (Task 4) используется в Task 5/8; `AudioCapture: PCMSource` (Task 7) — в Task 5 определён протокол; `LDACPacket.frames/bytes` (Task 1) — в Task 4 `RTPPacketizer`.
-- Review Focus 1–5 закреплены тестами в Task 4, 4, 5, 4, 8.
+- Spec, stage 1: toggle (Task 8), virtual device (Task 7), any player → LDAC (Task 7/8), quality on the fly (Task 1/5/8), stream status (Task 5/8), device choice (Task 6/8), return of the system A2DP (Task 4/8), Mac volume (Task 7, with the caveat about BlackHole's support). Auto mode, following the sample rate, aptX HD, AVRCP and Control Center are outside this plan by the scope decision.
+- Names: `HBAVDTPSession.stopAndRestoreSystemAudio` (Task 4) is used in Task 5/8; `AudioCapture: PCMSource` (Task 7) — the protocol is defined in Task 5; `LDACPacket.frames/bytes` (Task 1) — in Task 4 `RTPPacketizer`.
+- Review Focus 1–5 are pinned by tests in Task 4, 4, 5, 4, 8.

@@ -12,7 +12,7 @@ fi
 
 swift build -c release   # before quitting: a build that fails leaves the running copy alone
 
-# A plain kill is the same as «Выход»: the app gives the headphones and the output back, then exits.
+# A plain kill is the same as "Quit": the app gives the headphones and the output back, then exits.
 # That can take it about 90 s when the headphones are slow to return.
 if pkill -x HiResBuddy; then
     echo "quitting the running copy"

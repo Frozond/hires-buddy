@@ -44,4 +44,4 @@ Every 100 ms `Streamer` takes a `LinkSample`. On Auto, `StreamQuality` judges it
 - `third_party/`: Sony's LDAC encoder and FFmpeg's aptX encoder
 - `player/` and `spike/`: the first prototype. The build doesn't use them.
 - `docs/measurements/`: how to capture a Bluetooth log, and what is still to check on real headphones
-- `docs/superpowers/specs/` and `docs/superpowers/plans/archive/`: the original design and the finished plans, in Russian
+- `docs/superpowers/specs/` and `docs/superpowers/plans/archive/`: the original design and the finished plans

@@ -118,14 +118,14 @@ public final class SessionController: ObservableObject {
     /// The panel's status line. A failure's text stays the main line even while the headphones are on their way
     /// back to macOS (see `statusNote`); a plain stop shows the return itself.
     public var statusLine: String {
-        if fallingBackToAptXHD { return "LDAC нет — подключаю aptX HD…" }
+        if fallingBackToAptXHD { return "No LDAC — connecting over aptX HD…" }
         switch phase {
         case .error(let message): return message
-        case .stopping: return "Возвращаю наушники системе…"
-        case _ where isReturningHeadphones: return "Возвращаю наушники системе…"
-        case .off: return selected?.isConnected == true ? "Подключены · системный звук macOS" : "Не подключены"
-        case .connecting: return "Подключаю \(codec.displayName)…"
-        case .streaming: return "\(stats?.codecName ?? codec.displayName) · поток идёт"
+        case .stopping: return "Returning the headphones to macOS…"
+        case _ where isReturningHeadphones: return "Returning the headphones to macOS…"
+        case .off: return selected?.isConnected == true ? "Connected · macOS system sound" : "Not connected"
+        case .connecting: return "Connecting over \(codec.displayName)…"
+        case .streaming: return "\(stats?.codecName ?? codec.displayName) · streaming"
         }
     }
 
@@ -133,7 +133,7 @@ public final class SessionController: ObservableObject {
     /// they left on their own — nothing is being returned then).
     public var statusNote: String? {
         guard case .error = phase, isReturningHeadphones, !headphonesLeft else { return nil }
-        return "возвращаю наушники…"
+        return "returning the headphones…"
     }
 
     /// The selected headphones are connected and the driver is installed. LDAC support does not gate it: unknown
@@ -290,8 +290,8 @@ public final class SessionController: ObservableObject {
     private func microphoneAnswered(_ granted: Bool, _ target: Headphones) {
         guard phase == .connecting, streamer == nil else { return }   // switched off while the prompt was up
         guard granted else {
-            return fail("Нет доступа к микрофону: разрешите HiRes Buddy в Системных настройках → "
-                        + "Конфиденциальность и безопасность → Микрофон (иначе звук не захватывается)")
+            return fail("No microphone access: allow HiRes Buddy in System Settings → "
+                        + "Privacy & Security → Microphone (without it, sound can't be captured)")
         }
         start(target)
     }
@@ -299,19 +299,19 @@ public final class SessionController: ObservableObject {
     private func start(_ target: Headphones) {
         let capture: PCMSource
         do { capture = try makeCapture() } catch {
-            return fail("Устройство HiRes Buddy недоступно — переустановите драйвер (\(error))")
+            return fail("The HiRes Buddy device is unavailable — reinstall the driver (\(error))")
         }
         // Start at the rate the player has set (AudioCapture already brought it into 44.1–96 kHz), within the codec's.
         let rateSource = capture as? RateFollowingSource
         do { try rateSource?.limitRates(to: codec.supportedRates) } catch {
-            return fail("Не удалось перевести HiRes Buddy на частоту \(codec.displayName) (\(error))")
+            return fail("Couldn't set HiRes Buddy to a sample rate \(codec.displayName) supports (\(error))")
         }
-        guard let session = makeSession(target.id) else { return fail("Неверный адрес \(target.id)") }
+        guard let session = makeSession(target.id) else { return fail("Invalid address \(target.id)") }
         guard let output = switcher.deviceID(named: AudioCapture.deviceName) else {
-            return fail("Устройство HiRes Buddy пропало — переустановите драйвер")
+            return fail("The HiRes Buddy device has disappeared — reinstall the driver")
         }
         do { try switcher.switchTo(output) } catch {
-            return fail("Не удалось сделать HiRes Buddy выходом по умолчанию (\(error))")
+            return fail("Couldn't make HiRes Buddy the default output (\(error))")
         }
         address = target.id
         autoReapplies = 0
@@ -347,7 +347,7 @@ public final class SessionController: ObservableObject {
             self.session = nil
             self.capture = nil
             restoreOutput()
-            fail("Не удалось запустить \(codec.displayName)-кодер (\(error))")
+            fail("Couldn't start the \(codec.displayName) encoder (\(error))")
         }
     }
 
@@ -418,7 +418,7 @@ public final class SessionController: ObservableObject {
             sessionStreamed = true
         case .closed:
             log.info("session closed")
-            if phase != .stopping { phase = .error("Наушники закрыли поток") }   // not asked for: say so
+            if phase != .stopping { phase = .error("The headphones closed the stream") }   // not asked for: say so
             sessionEnded(failed: false)
         case .failed:
             log.error("session failed: \(err.map { "\($0)" } ?? "?", privacy: .public)")
@@ -543,7 +543,7 @@ public final class SessionController: ObservableObject {
         phase = .off
         setCodecInternally(.aptxHD)
         guard canEnable else {
-            return fail("Наушники без LDAC; aptX HD не удалось включить — наушники не вернулись, включите ещё раз")
+            return fail("No LDAC on these headphones, and aptX HD couldn't start: they didn't reconnect — turn Hi-Res on again")
         }
         enable()
     }
@@ -769,15 +769,15 @@ public final class SessionController: ObservableObject {
     static func describe(_ err: Error?, session: HBAVDTPSession?, codec: CodecKind = .ldac,
                          sampleRate: Int = 48_000) -> String {
         guard Self.isNoHiResCodec(err), let session else { return describe(err) }
-        if session.discoveredSinkCount == 0 { return "Аудиоканал наушников занят (другое устройство?) — повторите попытку" }
+        if session.discoveredSinkCount == 0 { return "The headphones' audio channel is busy (another device?) — try again" }
         let caps = CodecCapabilities(discovered: session.discoveredCapabilities)
         switch codec {
         case .ldac where session.discoveredLDACRates != 0:
-            return "Наушники не поддерживают LDAC \(Self.khz(Double(sampleRate))) кГц стерео"
+            return "The headphones don't support LDAC at \(Self.khz(Double(sampleRate))) kHz stereo"
         case .aptxHD where caps.aptxHDRates != 0:
-            return "Наушники не поддерживают aptX HD \(Self.khz(Double(sampleRate))) кГц стерео"
+            return "The headphones don't support aptX HD at \(Self.khz(Double(sampleRate))) kHz stereo"
         case .aptxHD where !caps.available.isEmpty:
-            return "Наушники не поддерживают aptX HD (есть: \(caps.available.map(\.displayName).joined(separator: ", ")))"
+            return "The headphones don't support aptX HD (available: \(caps.available.map(\.displayName).joined(separator: ", ")))"
         default:
             return describe(err)
         }
@@ -786,28 +786,28 @@ public final class SessionController: ObservableObject {
     static func describe(_ err: Error?) -> String {
         if let failure = err as? StreamFailure {
             switch failure {
-            case .captureFailed(let e): return "Не удалось захватить звук: \(e)"
+            case .captureFailed(let e): return "Couldn't capture sound: \(e)"
             case .sourceFailed(HBError.sampleRateChanged(let expected, let actual)):
-                return "Частота дискретизации HiRes Buddy сменилась на \(Self.khz(actual)) кГц и не вернулась "
-                    + "к \(Self.khz(expected)) кГц — поток остановлен"
-            case .sourceFailed(let e): return "Захват звука прервался: \(e)"
-            case .encoderFailed(let e): return "Не удалось перенастроить кодер на новую частоту: \(e)"
+                return "The HiRes Buddy sample rate changed to \(Self.khz(actual)) kHz and didn't return "
+                    + "to \(Self.khz(expected)) kHz — the stream was stopped"
+            case .sourceFailed(let e): return "Sound capture was interrupted: \(e)"
+            case .encoderFailed(let e): return "Couldn't set the encoder to the new sample rate: \(e)"
             }
         }
         guard let e = err as NSError?, e.domain == HBErrorDomain else {
-            return "Поток прервался" + (err.map { ": \($0.localizedDescription)" } ?? "")
+            return "The stream was interrupted" + (err.map { ": \($0.localizedDescription)" } ?? "")
         }
-        let detail = " (код \(e.code): \(e.localizedDescription))"
+        let detail = " (code \(e.code): \(e.localizedDescription))"
         switch HBSessionError.Code(rawValue: e.code) {
-        case .errorSinkRejected?: return "Наушники отклонили поток"
-        case .errorNoHiResCodec?: return "Наушники не поддерживают Hi-Res кодеки"
-        case .errorSinkDisconnected?: return "Наушники отключились"
-        case .errorChannelOpenFailed?: return "Не удалось подключиться к наушникам" + detail
-        case .errorTransportFailed?: return "Не удалось открыть аудиоканал (hiresbuddy-transport)"
-        case .errorTimeout?: return "Наушники не отвечают"
+        case .errorSinkRejected?: return "The headphones rejected the stream"
+        case .errorNoHiResCodec?: return "The headphones don't support Hi-Res codecs"
+        case .errorSinkDisconnected?: return "The headphones disconnected"
+        case .errorChannelOpenFailed?: return "Couldn't connect to the headphones" + detail
+        case .errorTransportFailed?: return "Couldn't open the audio channel (hiresbuddy-transport)"
+        case .errorTimeout?: return "The headphones aren't responding"
         case .errorPrivateAPIUnavailable?:
-            return "Эта версия macOS не поддерживает нужный HiRes Buddy Bluetooth-интерфейс" + detail
-        default: return "Ошибка сессии" + detail
+            return "This version of macOS doesn't support the Bluetooth interface HiRes Buddy needs" + detail
+        default: return "Session error" + detail
         }
     }
 

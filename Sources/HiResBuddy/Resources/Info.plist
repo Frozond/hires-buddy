@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>ru</string>
+	<string>en</string>
 	<key>CFBundleExecutable</key>
 	<string>HiResBuddy</string>
 	<key>CFBundleIdentifier</key>
@@ -27,8 +27,8 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>HiRes Buddy подключается к вашим Bluetooth-наушникам, чтобы передавать звук в LDAC.</string>
+	<string>HiRes Buddy connects to your Bluetooth headphones to send them sound over LDAC.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>HiRes Buddy забирает системный звук с виртуального устройства «HiRes Buddy», чтобы отправить его в наушники по LDAC. Микрофон не используется.</string>
+	<string>HiRes Buddy takes the system sound from the "HiRes Buddy" virtual device to send it to your headphones over LDAC. The microphone is not used.</string>
 </dict>
 </plist>

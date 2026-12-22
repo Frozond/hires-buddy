@@ -6,7 +6,7 @@ import LDACEncoder
 public enum CodecKind: String, Codable, CaseIterable, Sendable {
     case ldac, aptxHD
 
-    /// For the status line and logs: «LDAC», «aptX HD».
+    /// For the status line and logs: "LDAC", "aptX HD".
     public var displayName: String {
         switch self {
         case .ldac: return "LDAC"

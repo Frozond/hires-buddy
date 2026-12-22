@@ -77,7 +77,7 @@ final class SessionControllerTests: XCTestCase {
                                   devicesChanged: {})
         h.controller.refreshHeadphones()
         h.controller.setEnabled(true)
-        XCTAssertEqual(h.controller.phase, .error("Неверный адрес \(xm4.id)"))
+        XCTAssertEqual(h.controller.phase, .error("Invalid address \(xm4.id)"))
         XCTAssertEqual(outputs, [], "the output was never switched, not even for a moment")
         XCTAssertNil(h.controller.streamer)
     }
@@ -236,7 +236,7 @@ final class SessionControllerTests: XCTestCase {
         h.controller.setEnabled(true)
         h.recorder.sessions[0].move(to: .streaming)
         guard case .error(let message) = h.controller.phase else { return XCTFail("phase \(h.controller.phase)") }
-        XCTAssertTrue(message.hasPrefix("Не удалось захватить звук: "), message)
+        XCTAssertTrue(message.hasPrefix("Couldn't capture sound: "), message)
         XCTAssertTrue(h.recorder.sessions[0].stopCalled, "the headphones go back to macOS")
         XCTAssertNotEqual(h.directory.defaultOutput, hiresBuddy.id)
         h.directory.devices.append(xm4Output)
@@ -252,7 +252,7 @@ final class SessionControllerTests: XCTestCase {
         h.link.connected = [false, true]
         h.capture.fail(HBError.sampleRateChanged(expected: 48000, actual: 96000))
         guard case .error(let message) = h.controller.phase else { return XCTFail("phase \(h.controller.phase)") }
-        XCTAssertTrue(message.contains("частота") || message.contains("Частота"), message)
+        XCTAssertTrue(message.contains("sample rate changed"), message)
         XCTAssertTrue(h.recorder.sessions[0].stopCalled)
         h.directory.devices.append(xm4Output)
         await spin(until: { !h.controller.isReturningHeadphones })
@@ -299,14 +299,14 @@ final class SessionControllerTests: XCTestCase {
 
         let failedAt = Date()
         h.recorder.sessions[0].move(to: .failed, error: HBSessionError(.errorSinkDisconnected))
-        XCTAssertEqual(h.controller.phase, .error("Наушники отключились"))
-        XCTAssertTrue(h.controller.headphonesLeft, "the panel shows the error, not «Возвращаю…»")
+        XCTAssertEqual(h.controller.phase, .error("The headphones disconnected"))
+        XCTAssertTrue(h.controller.headphonesLeft, "the panel shows the error, not 'Returning…'")
         XCTAssertFalse(h.recorder.sessions[0].stopCalled, "nothing drops or pages the link")
         XCTAssertEqual(h.directory.defaultOutput, speakers.id, "output restored at once")
         await spin(until: { !h.controller.isReturningHeadphones })
         XCTAssertFalse(h.controller.isReturningHeadphones)
         XCTAssertLessThan(Date().timeIntervalSince(failedAt), 2, "the short wait, not the 30 s one")
-        XCTAssertEqual(h.controller.phase, .error("Наушники отключились"))
+        XCTAssertEqual(h.controller.phase, .error("The headphones disconnected"))
         XCTAssertFalse(h.controller.headphonesLeft)
     }
 
@@ -351,7 +351,7 @@ final class SessionControllerTests: XCTestCase {
         defer { HeadphoneDiscovery.channelOpener = real }
         let h = Harness()
         h.controller.refreshHeadphones()
-        h.controller.refreshHeadphones()            // panel opened again, «Обновить список»
+        h.controller.refreshHeadphones()            // panel opened again, "Refresh List"
         await spin(until: { !opened.isEmpty }, timeout: 0.3)
         XCTAssertEqual(opened, [], "no L2CAP channel is opened to connected headphones on refresh")
         XCTAssertTrue(h.recorder.sessions.isEmpty)
@@ -398,7 +398,7 @@ final class SessionControllerTests: XCTestCase {
         h.link.connected = [false, true]
         h.recorder.sessions[0].sinkCount = 3              // free sink endpoints answered, none with LDAC
         h.recorder.sessions[0].move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
-        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают Hi-Res кодеки"))
+        XCTAssertEqual(h.controller.phase, .error("The headphones don't support Hi-Res codecs"))
         XCTAssertEqual(h.defaults.object(forKey: "ldacRates.\(xm4.id)") as? Int, 0)
         XCTAssertEqual(h.controller.selected?.ldacSampleRates, 0)
         h.directory.devices.append(xm4Output)
@@ -425,7 +425,7 @@ final class SessionControllerTests: XCTestCase {
         h.recorder.sessions[0].sinkCount = 0              // every sink endpoint in use (multipoint, another host)
         h.recorder.sessions[0].move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
         guard case .error(let message) = h.controller.phase else { return XCTFail("phase \(h.controller.phase)") }
-        XCTAssertTrue(message.contains("занят"), message)
+        XCTAssertTrue(message.contains("busy"), message)
         XCTAssertNil(h.defaults.object(forKey: "ldacRates.\(xm4.id)"), "nothing learned about LDAC")
         XCTAssertNil(h.controller.selected?.ldacSampleRates)
         h.directory.devices.append(xm4Output)
@@ -439,7 +439,7 @@ final class SessionControllerTests: XCTestCase {
         h.recorder.sessions[1].sinkCount = 2
         h.recorder.sessions[1].rates = 0x20
         h.recorder.sessions[1].move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
-        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают LDAC 48 кГц стерео"))
+        XCTAssertEqual(h.controller.phase, .error("The headphones don't support LDAC at 48 kHz stereo"))
         XCTAssertNil(h.defaults.object(forKey: "ldacRates.\(xm4.id)"))
         h.directory.devices.append(xm4Output)
         await spin(until: { !h.controller.isReturningHeadphones })
@@ -615,7 +615,7 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertEqual(h.controller.phase, .streaming)
         XCTAssertEqual(h.controller.streamer?.codec, .aptxHD)
         XCTAssertEqual(h.controller.streamer?.isAutoQualityActive, false, "Auto is LDAC-only")
-        XCTAssertEqual(h.controller.qualityMode, .auto, "the saved Авто is kept")
+        XCTAssertEqual(h.controller.qualityMode, .auto, "the saved Auto is kept")
         XCTAssertEqual(h.makeController().qualityMode, .auto)
         XCTAssertEqual(h.defaults.string(forKey: "codec.\(xm4.id)"), "aptxHD")
 
@@ -663,7 +663,7 @@ final class SessionControllerTests: XCTestCase {
         h.controller.refreshHeadphones()
         XCTAssertEqual(h.controller.codec, .ldac)
         h.controller.setEnabled(true)
-        XCTAssertEqual(h.controller.statusLine, "Подключаю LDAC…")
+        XCTAssertEqual(h.controller.statusLine, "Connecting over LDAC…")
         let first = h.recorder.sessions[0]
         XCTAssertEqual(first.startedCodec?.isLDAC, true)
         first.sinkCount = 3                                 // FreeBuds-like: SBC, AAC, aptX HD — no LDAC
@@ -673,7 +673,7 @@ final class SessionControllerTests: XCTestCase {
         first.move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
 
         XCTAssertEqual(h.controller.phase, .connecting, "not an error: retrying with aptX HD")
-        XCTAssertEqual(h.controller.statusLine, "LDAC нет — подключаю aptX HD…")
+        XCTAssertEqual(h.controller.statusLine, "No LDAC — connecting over aptX HD…")
         XCTAssertEqual(h.controller.availableCodecs, [.aptxHD])
         h.directory.devices.append(xm4Output)
         await spin(until: { h.recorder.sessions.count == 2 })
@@ -706,7 +706,7 @@ final class SessionControllerTests: XCTestCase {
         h.recorder.sessions[0].sinkCount = 2
         h.link.connected = [false, true]
         h.recorder.sessions[0].move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
-        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают Hi-Res кодеки"))
+        XCTAssertEqual(h.controller.phase, .error("The headphones don't support Hi-Res codecs"))
         h.directory.devices.append(xm4Output)
         await spin(until: { !h.controller.isReturningHeadphones })
         XCTAssertEqual(h.recorder.sessions.count, 1, "no retry")
@@ -723,7 +723,7 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertEqual(h.capture.limits, [[44_100, 48_000]])
         XCTAssertEqual(session.startedBit, LDACSampleRate.hz48000.avdtpBit)
         session.move(to: .streaming)
-        XCTAssertEqual(h.controller.statusLine, "aptX HD · поток идёт", "before the first stats: the chosen codec")
+        XCTAssertEqual(h.controller.statusLine, "aptX HD · streaming", "before the first stats: the chosen codec")
         h.capture.changeRate(to: 96_000)                    // even if the source reported it, the stream stays at 48
         XCTAssertEqual(session.reconfiguredBits, [])
         XCTAssertEqual(h.controller.streamer?.sampleRate, .hz48000)
@@ -767,7 +767,7 @@ final class SessionControllerTests: XCTestCase {
             userInfo: [NSLocalizedDescriptionKey: "private Bluetooth API unavailable"]))
         XCTAssertLessThan(Date().timeIntervalSince(failedAt), 1)
         guard case .error(let message) = h.controller.phase else { return XCTFail("phase \(h.controller.phase)") }
-        XCTAssertTrue(message.contains("код 7"), message)
+        XCTAssertTrue(message.contains("code 7"), message)
         XCTAssertFalse(h.controller.isReturningHeadphones, "no takeover: no wait for a reconnect")
         XCTAssertNil(h.controller.streamer)
         XCTAssertEqual(h.directory.defaultOutput, xm4Output.id, "output restored")
@@ -790,11 +790,11 @@ final class SessionControllerTests: XCTestCase {
         let failedAt = Date()
         session.move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
         XCTAssertLessThan(Date().timeIntervalSince(failedAt), 1)
-        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают Hi-Res кодеки"))
+        XCTAssertEqual(h.controller.phase, .error("The headphones don't support Hi-Res codecs"))
         XCTAssertNotEqual(h.directory.defaultOutput, hiresBuddy.id, "output restored at once")
         XCTAssertTrue(h.controller.isReturningHeadphones, "took over: the headphones are on their way back")
-        XCTAssertEqual(h.controller.statusLine, "Наушники не поддерживают Hi-Res кодеки", "the error, not «Возвращаю…»")
-        XCTAssertEqual(h.controller.statusNote, "возвращаю наушники…")
+        XCTAssertEqual(h.controller.statusLine, "The headphones don't support Hi-Res codecs", "the error, not 'Returning…'")
+        XCTAssertEqual(h.controller.statusNote, "returning the headphones…")
 
         h.link.connected = [false, true]                    // the restore hook drops the link, macOS reconnects
         h.directory.devices.append(xm4Output)
@@ -802,7 +802,7 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertFalse(h.controller.isReturningHeadphones)
         XCTAssertLessThan(Date().timeIntervalSince(failedAt), 2, "back with the reconnect, not after 30 s")
         XCTAssertEqual(h.directory.defaultOutput, xm4Output.id)
-        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают Hi-Res кодеки"))
+        XCTAssertEqual(h.controller.phase, .error("The headphones don't support Hi-Res codecs"))
         XCTAssertNil(h.controller.statusNote)
     }
 
@@ -821,7 +821,7 @@ final class SessionControllerTests: XCTestCase {
         let failedAt = Date()
         session.move(to: .failed, error: HBSessionError(.errorNoHiResCodec))
         XCTAssertLessThan(Date().timeIntervalSince(failedAt), 1)
-        XCTAssertEqual(h.controller.phase, .error("Наушники не поддерживают Hi-Res кодеки"))
+        XCTAssertEqual(h.controller.phase, .error("The headphones don't support Hi-Res codecs"))
         XCTAssertFalse(h.controller.isReturningHeadphones, "no restore ran: nothing to wait for")
         XCTAssertEqual(h.directory.defaultOutput, xm4Output.id)
         XCTAssertNil(h.controller.statusNote)
@@ -843,12 +843,12 @@ final class SessionControllerTests: XCTestCase {
             h.capture.feed(frames: 480)                     // 10 ms of audio per 10 ms tick: real time
             return h.controller.phase != .streaming
         }, timeout: 5)
-        XCTAssertEqual(h.controller.phase, .error("Наушники отключились"))
+        XCTAssertEqual(h.controller.phase, .error("The headphones disconnected"))
         XCTAssertTrue(session.stopCalled, "the Streamer stopped the session: its restore hook ran")
         XCTAssertTrue(h.controller.isReturningHeadphones, "so the reconnect is waited for")
         XCTAssertFalse(h.controller.canEnable, "no retry mid-restore")
         XCTAssertEqual(h.directory.defaultOutput, speakers.id, "first restore: the fallback")
-        XCTAssertEqual(h.controller.statusNote, "возвращаю наушники…")
+        XCTAssertEqual(h.controller.statusNote, "returning the headphones…")
 
         h.link.connected = [false, true]
         h.directory.devices.append(xm4Output)
@@ -906,7 +906,7 @@ final class SessionControllerTests: XCTestCase {
         h.link.connected = [true]
         h.controller.setEnabled(false)
         XCTAssertTrue(h.controller.isReturningHeadphones)
-        XCTAssertEqual(h.controller.statusLine, "Возвращаю наушники системе…")
+        XCTAssertEqual(h.controller.statusLine, "Returning the headphones to macOS…")
         XCTAssertNil(h.controller.statusNote)
         h.link.connected = [false, true]
         h.directory.devices.append(xm4Output)
@@ -944,10 +944,10 @@ final class SessionControllerTests: XCTestCase {
         let open = NSError(domain: HBErrorDomain, code: HBSessionError.errorChannelOpenFailed.rawValue,
                            userInfo: [NSLocalizedDescriptionKey: "signaling channel open failed after 10 attempts"])
         let text = SessionController.describe(open)
-        XCTAssertTrue(text.contains("код 4") && text.contains("after 10 attempts"), text)
+        XCTAssertTrue(text.contains("code 4") && text.contains("after 10 attempts"), text)
         let api = NSError(domain: HBErrorDomain, code: HBSessionError.errorPrivateAPIUnavailable.rawValue,
                           userInfo: [NSLocalizedDescriptionKey: "private Bluetooth API unavailable"])
-        XCTAssertTrue(SessionController.describe(api).contains("код 7"), SessionController.describe(api))
+        XCTAssertTrue(SessionController.describe(api).contains("code 7"), SessionController.describe(api))
     }
 
     // MARK: - Default output while streaming
