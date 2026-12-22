@@ -1052,7 +1052,8 @@ private final class Harness {
     let directory: FakeDirectory
     let capture = FakeCapture()
     let link = FakeLink()
-    let defaults: UserDefaults
+    private let settings = TemporaryDefaults()
+    var defaults: UserDefaults { settings.defaults }
     let recorder = SessionRecorder()
     let clock = FakeClock()
     var controller: SessionController!
@@ -1066,9 +1067,6 @@ private final class Harness {
     init(paired: [Headphones] = [xm4],
          installer: @escaping @MainActor () async throws -> Void = {}, timing: SessionController.Timing = fastTiming) {
         directory = FakeDirectory([speakers, xm4Output, hiresBuddy], defaultOutput: xm4Output.id)
-        let suite = "SessionControllerTests.\(UUID())"
-        defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
         self.paired = paired
         self.installer = installer
         self.timing = timing
