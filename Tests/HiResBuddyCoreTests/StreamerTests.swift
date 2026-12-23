@@ -739,6 +739,39 @@ final class StreamerTests: XCTestCase {
         engine.stop()
     }
 
+    func testUnixStreamTransportCapsSendBufferSoStallsTriggerBackpressure() throws {
+        var sv: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 else { throw POSIXError(.EIO) }
+        defer { close(sv[0]); close(sv[1]) }
+        // Simulate bluetoothd's pipe: large buffers on both ends before StreamEngine prepares the fd.
+        var big: Int32 = 32_768
+        _ = setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &big, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &big, socklen_t(MemoryLayout<Int32>.size))
+
+        let clock = EngineClock()
+        let engine = StreamEngine(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .sq), quality: .sq,
+                                  sampleRate: 48_000, now: { clock.t })
+        engine.start(fd: sv[0], timers: false)
+        defer { engine.stop() }
+
+        var actualBuf: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        XCTAssertEqual(getsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &actualBuf, &len), 0)
+        XCTAssertEqual(Int(actualBuf), StreamEngine.unixTransportSendBufferBytes)
+
+        // Feed 0.6 s of audio (preroll + lead); peer never reads (radio stall). A 32 KB buffer would swallow all
+        // ~15 packets silently, whereas the capped buffer must surface backpressure with zero short writes.
+        let pcm = [Float](repeating: 0, count: 48_000 * 2 * 6 / 10)
+        pcm.withUnsafeBufferPointer { engine.input.write($0) }
+        engine.pump()
+        clock.t += 0.5
+        engine.pump()
+
+        let s = engine.snapshot(at: clock.t)
+        XCTAssertGreaterThan(s.backpressureTicks, 0, "stalled peer must surface EAGAIN quickly")
+        XCTAssertEqual(s.writeErrors, 0, "capped AF_UNIX stream socket must not produce short writes")
+    }
+
     func testAutoSitsOutThePrerollAndASecondMore() throws {
         let rig = try autoRig(ticks: 300)        // 1.2 s: more than a second since Auto was switched on
         rig.hiccup()                             // counts at 2 s: testOverduePacketsStepAutoDown
