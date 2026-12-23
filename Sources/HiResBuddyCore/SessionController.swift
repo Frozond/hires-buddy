@@ -100,6 +100,8 @@ public final class SessionController: ObservableObject {
         }
     }
     @Published public private(set) var stats: StreamStats?
+    /// Rolling 60-second LDAC bitrate history (kept even while the panel popover is closed).
+    @Published public private(set) var bitrateHistory = BitrateHistory()
     /// From the end of a stream until the headphones are back with macOS and the output is restored.
     @Published public private(set) var isReturningHeadphones = false
     /// The stream ended because the headphones went away (link down): shown as the error, not as "returning".
@@ -322,10 +324,14 @@ public final class SessionController: ObservableObject {
         sessionStreamed = false
         self.capture = capture
         let rate = rateSource.flatMap { LDACSampleRate(rawValue: $0.sampleRate) } ?? .hz48000
+        bitrateHistory.reset()
         let streamer = Streamer(session: session, codec: codec, sampleRate: rate, quality: quality)
         // Auto is LDAC's: under aptX HD the Streamer keeps the mode without acting on it (nothing is persisted).
         streamer.qualityMode = qualityMode
-        streamer.onStats = { [weak self] in self?.stats = $0 }
+        streamer.onStats = { [weak self] s in
+            self?.stats = s
+            self?.bitrateHistory.record(s)
+        }
         streamer.onStateChange = { [weak self] state, err in self?.sessionChanged(state, err) }
         // A switch the session could not start was reverted (or its retry worked): the picker follows.
         streamer.onCodecChange = { [weak self, weak streamer] kind in
@@ -469,6 +475,7 @@ public final class SessionController: ObservableObject {
         guard streamer != nil, !isReturningHeadphones else { return }
         log.notice("stopped: \(failed ? "failed" : "closed", privacy: .public)\(left ? ", headphones left" : "", privacy: .public)")
         stats = nil
+        bitrateHistory.reset()
         stopWatchingOutput()
         restoreOutput()
         if failed && !left && !returning {
@@ -522,6 +529,7 @@ public final class SessionController: ObservableObject {
         session = nil
         capture = nil
         stats = nil
+        bitrateHistory.reset()
         isReturningHeadphones = false
         headphonesLeft = false
         if phase == .stopping { phase = .off }
