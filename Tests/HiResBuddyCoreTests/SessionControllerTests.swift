@@ -921,6 +921,18 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertNotNil(h.controller.driverInstallError)
     }
 
+    func testDriverInstallEndsOnceTheDeviceAppears() async {
+        let directory = FakeDirectory([speakers, xm4Output], defaultOutput: xm4Output.id)
+        let h = Harness(directory: directory, installer: { directory.devices.append(hiresBuddy) })
+        XCTAssertFalse(h.controller.driverInstalled)
+        h.controller.installDriver()
+        XCTAssertTrue(h.controller.isInstallingDriver)
+        await spin(until: { !h.controller.isInstallingDriver })
+        XCTAssertFalse(h.controller.isInstallingDriver, "no 10 s of polling once the device is there")
+        XCTAssertTrue(h.controller.driverInstalled)
+        XCTAssertNil(h.controller.driverInstallError)
+    }
+
     func testLaunchRestoresAnOutputLeftOnHiResBuddy() {
         let h = Harness()
         h.defaults.set(xm4Output.uid, forKey: OutputDeviceSwitcher.Keys.previousUID)   // written by the crashed run
@@ -1085,8 +1097,9 @@ private final class Harness {
     static let fastTiming = SessionController.Timing(reconnectPoll: 0.01, restoreRetry: 0.01, closeTimeout: 0.5)
 
     init(paired: [Headphones] = [xm4],
+         directory: FakeDirectory = FakeDirectory([speakers, xm4Output, hiresBuddy], defaultOutput: xm4Output.id),
          installer: @escaping @MainActor () async throws -> Void = {}, timing: SessionController.Timing = fastTiming) {
-        directory = FakeDirectory([speakers, xm4Output, hiresBuddy], defaultOutput: xm4Output.id)
+        self.directory = directory
         self.paired = paired
         self.installer = installer
         self.timing = timing

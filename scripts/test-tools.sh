@@ -1,5 +1,6 @@
 #!/bin/bash
-# Tests for the measurement tooling and check-doc-paths.py, and a syntax check of launch.command (no Swift involved).
+# Tests for the measurement tooling, check-doc-paths.py and driver/install.sh, and a syntax check of launch.command
+# (no Swift involved).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 for script in launch.command scripts/hci-capture.sh scripts/fuzz.sh scripts/test-sanitized.sh; do bash -n "$script"; done
