@@ -1031,6 +1031,26 @@ final class SessionControllerTests: XCTestCase {
         await spin(until: { h.controller.phase == .off })
     }
 
+    func testBitrateHistoryRecordsSamplesAndClearsOnStop() async {
+        let h = Harness()
+        h.controller.refreshHeadphones()
+        h.controller.setEnabled(true)
+        h.recorder.sessions[0].move(to: .streaming)
+
+        await spin(until: {
+            h.capture.feed(frames: 480)
+            return !h.controller.bitrateHistory.samples.isEmpty
+        }, timeout: 3)
+        XCTAssertFalse(h.controller.bitrateHistory.samples.isEmpty)
+        XCTAssertEqual(h.controller.bitrateHistory.samples.last?.targetKbps, h.controller.stats?.nominalBitrateKbps)
+
+        h.link.connected = [false, true]
+        h.controller.setEnabled(false)
+        XCTAssertTrue(h.controller.bitrateHistory.samples.isEmpty, "history clears when the stream stops")
+        h.directory.devices.append(xm4Output)
+        await spin(until: { h.controller.phase == .off })
+    }
+
     /// Yields the main actor (the controller's timers run on the main queue) until `done` or the timeout.
     private func spin(until done: () -> Bool, timeout: TimeInterval = 3) async {
         let end = Date(timeIntervalSinceNow: timeout)

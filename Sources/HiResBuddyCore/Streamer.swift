@@ -494,6 +494,10 @@ final class StreamEngine: @unchecked Sendable {
     /// Queued packets count as overdue (transport backlog, for ABR) once due for longer than this: more than two
     /// 4 ms send ticks, so timer jitter on a healthy link reads as an empty TX queue.
     private static let overdueGrace = 0.010
+    /// Send-buffer cap for `bluetoothd`'s `AF_UNIX` `SOCK_STREAM` L2CAP socket (~6 LDAC packets ≈ 48 ms at 660 kbps).
+    /// `SO_NWRITE` always reports 0 on Unix sockets, so leaving `bluetoothd`'s large buffer (~32–40 KB) uncapped hides
+    /// 120–300 ms radio stalls from ABR until the headphones' ~250 ms cushion starves.
+    static let unixTransportSendBufferBytes = 4096
 
     init(encoder: any AudioCodec, quality: LDACQuality, sampleRate: Int,
          now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }) {
@@ -552,6 +556,19 @@ final class StreamEngine: @unchecked Sendable {
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
         var one: Int32 = 1   // a dead transport must report EPIPE, not kill the process with SIGPIPE
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        // Cap only AF_UNIX SOCK_STREAM (CBL2CAPChannel's pipe), leaving TCP/dgram test sockets untouched.
+        var su = sockaddr_un()
+        var suLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let gotName = withUnsafeMutablePointer(to: &su) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &suLen) }
+        }
+        var sockType: Int32 = 0
+        var typeLen = socklen_t(MemoryLayout<Int32>.size)
+        if gotName == 0, su.sun_family == sa_family_t(AF_UNIX),
+           getsockopt(fd, SOL_SOCKET, SO_TYPE, &sockType, &typeLen) == 0, sockType == SOCK_STREAM {
+            var sndbuf = Int32(Self.unixTransportSendBufferBytes)
+            _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, socklen_t(MemoryLayout<Int32>.size))
+        }
     }
 
     /// `timers: false` (tests): nothing runs by itself; the caller drives `pump()` and `checkLink()`.

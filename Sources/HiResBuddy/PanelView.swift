@@ -178,6 +178,10 @@ struct PanelView: View {
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
+            if s.codec == .ldac, !controller.bitrateHistory.samples.isEmpty {
+                BitrateChartView(history: controller.bitrateHistory, sampleRate: s.sampleRate)
+                    .padding(.top, 4)
+            }
         }
     }
 
