@@ -9,6 +9,7 @@
 
 // Stand-in for CBClassicPeer. A category on NSObject would clash with CBPeripheral's openL2CAPChannel:.
 @interface HBClassicPeerShim : NSObject
+@property(readonly) CBManager *manager;      // CBPeer's: a CBClassicManager
 - (void)setConnectL2CAPCallback:(void (^)(CBL2CAPChannel *ch, long code))cb;
 - (id)openL2CAPChannel:(unsigned long)psm;   // raw PSM; returns it as NSNumber
 @end

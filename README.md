@@ -11,7 +11,7 @@ headphones over LDAC or aptX HD, at the rate the player sets (LDAC 44.1–96 kHz
 quality is 990/660/330 kbps or "Auto" and switches on the fly, the panel shows the stream stats (codec,
 rate, bitrate, packets, drops, uptime, buffer); see [Codecs, quality, sample rate](#codecs-quality-sample-rate).
 Switching off (or quitting) hands the headphones back to macOS (AAC/SBC) and puts the previous output back.
-Tested on Sony WH-1000XM4 (LDAC), macOS 15 / Apple Silicon; aptX HD awaits its first hardware check. Design:
+Tested on Apple Silicon with Sony WH-1000XM4 (LDAC, macOS 15) and WH-1000XM3 (LDAC and aptX HD, macOS 26). Design:
 [`docs/superpowers/specs/2026-10-16-hires-buddy-design.md`](docs/superpowers/specs/2026-10-16-hires-buddy-design.md).
 
 ## Build and run
@@ -118,9 +118,9 @@ nothing tries to page them.
   configuring one (one extra round trip each), so what is remembered is the headphones' whole offer. An
   endpoint that refuses or does not answer is skipped (the stream still starts on a fitting one); such a
   discovery only adds to what is remembered.
-- **aptX HD is not yet confirmed on hardware.** The encoder matches FFmpeg bit for bit and the negotiation
-  follows bluez/Android; the first check is HUAWEI FreeBuds Pro 4 (whether they offer aptX HD to a Mac at
-  all is part of the check).
+- **aptX HD has had only a short check on hardware:** it plays on Sony WH-1000XM3 at 48 kHz. Long listening and
+  44.1 kHz are not checked yet, nor are HUAWEI FreeBuds Pro 4 (including whether they offer aptX HD to a Mac at
+  all). The encoder matches FFmpeg bit for bit and the negotiation follows bluez/Android.
 
 `hiresbuddy-cli` (`swift run hiresbuddy-cli probe | play <wav> | system`) is the command-line
 equivalent, used for hardware testing. **Do not run `probe` while macOS is playing to (owns A2DP on) the
@@ -174,9 +174,9 @@ LDAC_ADDR=00-11-22-33-44-55 LDAC_Q=sq ./play.sh "/path/to/track.flac"
   runs. It retries its A2DP every ~10 s; the sink rejects it, and the stray reject on our signaling
   channel is ignored.
 
-Tested only on WH-1000XM4 (LDAC). Other LDAC headphones should negotiate the same way; aptX HD
-(Qualcomm vendor codec `0x00D7:0x0024`, no media payload header — codewords straight after the RTP header)
-awaits its first hardware check — reports welcome.
+Tested only on WH-1000XM4 (LDAC) and WH-1000XM3 (LDAC and aptX HD). Other LDAC and aptX HD headphones should
+negotiate the same way — reports welcome. aptX HD is Qualcomm vendor codec `0x00D7:0x0024`, with no media payload
+header: codewords straight after the RTP header.
 
 ## Layout
 
