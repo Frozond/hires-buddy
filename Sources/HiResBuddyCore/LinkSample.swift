@@ -13,6 +13,9 @@ struct LinkSample {
     /// Packets in the sender's queue that the pacer wanted out more than a send tick ago and are still there (the
     /// transport did not take them): the part of the queue that is backlog, not the steady-state lead.
     var overduePackets = 0
+    /// The furthest the sender was behind the pacing clock since the last sample, in seconds: about what the sink's
+    /// cushion has lost, had the link caught up since or not.
+    var furthestBehind: TimeInterval = 0
     /// The sink's playback delay from its last AVDTP Delay Report, in ms; 0 while unknown.
     var sinkDelayMs = 0
     /// When, on the stream's clock.

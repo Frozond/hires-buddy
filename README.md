@@ -57,7 +57,9 @@ and any app plays through LDAC; the Mac's volume keys keep working.
   depth built from our own link evidence (packets overdue in the send queue, the socket backlog, refused
   writes, pacer drops, and the headphones' Delay Reports when they send them). It starts at 990 and moves
   along libldac's ladder 990 → 660 → 492 → 396 → 330 (492/396 are ABR-only steps; the panel's caption
-  shows them) — down at once when the queue backs up, back up one step after a few clean seconds. After a
+  shows them) — down at once when the queue backs up, back up one step after a few clean seconds. Below
+  990 a [short block](GLOSSARY.md) is forgiven: the headphones' buffer covers it. The burst that starts a stream
+  does not count either, while it is on course to be out within 4 s. After a
   [collapse](GLOSSARY.md) Auto holds one step below the quality that was playing (60 s at first), longer each
   time it recurs (up to 10 min). The labels follow the stream's rate (909/606/303 at 44.1/88.2 kHz).
   aptX HD has no quality levels: the picker is hidden and the saved Auto is kept for LDAC.
