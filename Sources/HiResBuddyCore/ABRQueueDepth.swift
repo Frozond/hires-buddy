@@ -23,6 +23,11 @@ import Foundation
 /// - a delay rise is 5: above "dangerous" (4) and growing, so one step down at any quality (4 would act only at
 ///   hq/sq, through their safety margin of 2); 5 / 5 = 1.0 adds no step later either.
 ///
+/// A short block (the sender never `shortBlock` behind since the last sample) can be forgiven: its overdue packets and
+/// backpressure then count as nothing. The sink still has most of its 0.25 s cushion, and the link is catching up; on
+/// the XM3 (2026-12-23) such blocks ended within 56 ms by themselves, while the stalls went on for 100 ms and more.
+/// A block that goes on is seen one sample later, at the latest some 175 ms after it began.
+///
 /// The sink sends Delay Reports only if SET_CONFIGURATION enabled Delay Reporting (`HBAVDTPSession.
 /// delayReportingConfigured`): on the XM4, whose LDAC endpoint does not offer it, that input stays at 0.
 struct ABRQueueDepth {
@@ -30,6 +35,10 @@ struct ABRQueueDepth {
     static let delayRiseMs = 20
     static let delayRisePackets = 5
     static let dropPackets = 6
+    /// ABR's "critical" depth, and the most worth telling it (`StreamQuality.judge`): anything deeper steps down no
+    /// further at once, but would stay in its average and cost one more step 0.5 s later, on a link long clear again.
+    static let critical = 6
+    static let shortBlock = 0.075
 
     private var last: LinkSample?
     /// Lowest delay the sink reported for this stream configuration (kept across `reset()`, a pause: it is the
@@ -47,11 +56,13 @@ struct ABRQueueDepth {
         delayFloorMs = nil
     }
 
-    mutating func depth(for s: LinkSample) -> Int {
-        var depth = max(0, s.overduePackets) + max(0, s.backlogBytes) / Self.packetBytes
+    mutating func depth(for s: LinkSample, forgivingShortBlocks: Bool = false) -> Int {
+        let forgiven = forgivingShortBlocks && s.furthestBehind < Self.shortBlock
+        var depth = max(0, s.backlogBytes) / Self.packetBytes
+        if !forgiven { depth += max(0, s.overduePackets) }
         lastSampleDropped = false
         if let last {
-            depth += max(0, s.backpressureTicks - last.backpressureTicks)
+            if !forgiven { depth += max(0, s.backpressureTicks - last.backpressureTicks) }
             if s.dropEvents > last.dropEvents {
                 depth += Self.dropPackets
                 lastSampleDropped = true

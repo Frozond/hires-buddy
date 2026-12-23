@@ -17,12 +17,17 @@ import os
 /// - hq is retired after `hqCollapsesBeforeRetirement` collapses there: each further one holds for `longestHold`. A
 ///   link that keeps collapsing at 990 kbps also plays it as garbage with an empty transmit queue (4 min of it on the
 ///   XM4, 2026-10-19), which ABR's queue depth cannot see.
+/// - Below hq a short block (`ABRQueueDepth.shortBlock`) is forgiven: nobody hears it. At hq it counts, because it is
+///   all the warning there may be of that garbage.
 /// - A manual pick forgets all of it. Another encoder or codec does not: the link is the same.
 final class StreamQuality {
     /// `judge` is due this often while sending; ABR counts its times in these samples.
     static let sampleIntervalMs = 100
     /// No decision until this long after the pre-roll has gone out as a burst, or after Auto was switched on.
     private static let warmUp = 1.0
+    /// The burst after the pre-roll does not count while it is on course to be out within this time: at 990 kbps it can
+    /// take more than 2 s on a link that keeps up (XM3, 2026-12-23).
+    private static let burstTime = 4.0
     /// ABR's further steps down within this time belong to the collapse that began them.
     private static let collapseDuration = 1.0
     private static let firstHold = 60.0
@@ -53,6 +58,8 @@ final class StreamQuality {
     private var abr: LDACABR?
     private var queueDepth = ABRQueueDepth()
     private var warmUntil = -Double.infinity
+    /// The burst after the pre-roll, until it has gone out or has fallen off course.
+    private var burst: (seconds: Double, from: Double)?
     private var collapses = Collapses()
     private var linkReportAt = -Double.infinity
 
@@ -98,8 +105,12 @@ final class StreamQuality {
     }
 
     /// The first packet after a (re)start is about to go out, with `preroll` seconds of audio behind it: that burst
-    /// fills the transmit queue without saying anything about the link.
-    func sendingStarts(preroll: Double) { warmUntil = now() + preroll + Self.warmUp }
+    /// fills the transmit queue without saying anything about the link. The first `burst` seconds of it go out at once.
+    func sendingStarts(preroll: Double, burst: Double) {
+        let from = now() + preroll
+        warmUntil = from + Self.warmUp
+        self.burst = (burst, from)
+    }
 
     /// The stream resumes after a pause with an empty queue: what came before is no longer evidence.
     func queueCleared() {
@@ -111,14 +122,14 @@ final class StreamQuality {
     ///
     /// libldac wants its Proc at every interval, so a sample that may not change the quality is still recorded
     /// (`enabled: false`): during the warm-up, unless it shows a pacer drop, and at the ceiling with nothing queued,
-    /// when ABR could only step up.
+    /// when ABR could only step up. The starting burst is recorded as an empty queue, to stay out of ABR's average.
     func judge(_ sample: LinkSample) {
         guard let abr else { return }
-        let depth = queueDepth.depth(for: sample)
-        let dropped = queueDepth.lastSampleDropped
         let before = current
+        let depth = queueDepth.depth(for: sample, forgivingShortBlocks: before != .hq)
+        let dropped = queueDepth.lastSampleDropped
         func evidence() -> String {
-            "TX depth \(depth): overdue \(sample.overduePackets), backlog \(sample.backlogBytes) B, backpressure \(sample.backpressureTicks), drops \(sample.dropEvents), sink delay \(sample.sinkDelayMs) ms"
+            "TX depth \(depth): overdue \(sample.overduePackets), backlog \(sample.backlogBytes) B, backpressure \(sample.backpressureTicks), drops \(sample.dropEvents), sink delay \(sample.sinkDelayMs) ms, behind \(Int((sample.furthestBehind * 1000).rounded())) ms"
         }
 
         if sample.at - linkReportAt >= Self.linkReportInterval {
@@ -134,9 +145,10 @@ final class StreamQuality {
         }
         if dropped { collapse(at: sample.at, playing: before, pacerDrop: true) }
 
-        let warming = sample.at < warmUntil && !dropped
+        let bursting = isBurstGoingOut(sample, depth: depth) && !dropped
+        let warming = (sample.at < warmUntil || bursting) && !dropped
         let atCeiling = collapses.ceiling.map { before.ladderIndex <= $0.ladderIndex } ?? false
-        if let next = abr.process(txQueueDepth: depth, enabled: !warming && !(atCeiling && depth == 0)) {
+        if let next = abr.process(txQueueDepth: bursting ? 0 : min(depth, ABRQueueDepth.critical), enabled: !warming && !(atCeiling && depth == 0)) {
             stored = next
             log.notice("auto quality (ABR): \(String(describing: before), privacy: .public) → \(String(describing: next), privacy: .public) (\(evidence(), privacy: .public))")
             if next.ladderIndex > before.ladderIndex { collapse(at: sample.at, playing: before, pacerDrop: false) }
@@ -147,6 +159,16 @@ final class StreamQuality {
             apply(ceiling)
             log.notice("auto quality (ABR): \(String(describing: above), privacy: .public) → \(String(describing: ceiling), privacy: .public) (held at the ceiling)")
         }
+    }
+
+    /// What `sample` shows waiting is the starting burst. After the warm-up, only while no more of it is left than if
+    /// it went out evenly over `burstTime`.
+    private func isBurstGoingOut(_ sample: LinkSample, depth: Int) -> Bool {
+        guard let burst, sample.at >= burst.from else { return false }
+        let timeLeft = 1 - (sample.at - burst.from) / Self.burstTime
+        let onCourse = timeLeft > 0 && (sample.at < warmUntil || sample.furthestBehind < burst.seconds * timeLeft)
+        if !onCourse || depth == 0 { self.burst = nil }   // too slow, or all of it has gone
+        return onCourse
     }
 
     /// The link could not carry `quality`: a new collapse, or the last one going on (then nothing changes).

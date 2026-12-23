@@ -772,6 +772,37 @@ final class StreamerTests: XCTestCase {
         XCTAssertEqual(s.writeErrors, 0, "capped AF_UNIX stream socket must not produce short writes")
     }
 
+    func testAShortBlockAt660LeavesAutoAlone() throws {
+        let rig = try RadioRig(quality: .sq)
+        XCTAssertEqual(rig.run(2, kbps: 3000), [.sq])
+        let before = rig.stats.backpressureTicks
+        XCTAssertEqual(rig.run(0.1, kbps: 0), [.sq])      // the socket takes the first half of it
+        XCTAssertEqual(rig.run(0.4, kbps: 3000), [.sq])
+        XCTAssertGreaterThan(rig.stats.backpressureTicks, before, "the sender did notice")
+    }
+
+    func testALongBlockAt660StepsAutoDown() throws {
+        let rig = try RadioRig(quality: .sq)
+        XCTAssertEqual(rig.run(2, kbps: 3000), [.sq])
+        rig.run(0.3, kbps: 0)
+        XCTAssertLessThan(rig.stats.nominalBitrateKbps, 660)
+        XCTAssertEqual(rig.stats.dropEvents, 0, "before any audio is lost")
+    }
+
+    /// The link of 2026-12-23 (WH-1000XM3): fast enough for 990 kbps, too slow to swallow the burst at once.
+    func testTheStartingBurstLeavesAutoAt990() throws {
+        for kbps in [1100.0, 1160, 1300] {
+            let rig = try RadioRig(quality: .hq)
+            XCTAssertEqual(rig.run(6, kbps: kbps), [.hq], "\(kbps) kbps")
+            if kbps == 1100 { XCTAssertGreaterThan(rig.stats.backpressureTicks, 500, "over two seconds of it") }
+        }
+    }
+
+    func testALinkTooSlowFor990StepsAutoDownAfterTheStart() throws {
+        let rig = try RadioRig(quality: .hq)
+        XCTAssertNotEqual(rig.run(2.6, kbps: 900).last, .hq)
+    }
+
     func testAutoSitsOutThePrerollAndASecondMore() throws {
         let rig = try autoRig(ticks: 300)        // 1.2 s: more than a second since Auto was switched on
         rig.hiccup()                             // counts at 2 s: testOverduePacketsStepAutoDown
@@ -1195,6 +1226,58 @@ private final class EngineRig {
 }
 
 /// LDAC-shaped: one 128-sample frame per block, 100 bytes, behind a media payload header.
+/// Auto on a fake clock, like `EngineRig`, sending into the kind of socket bluetoothd hands over (`AF_UNIX`,
+/// `SOCK_STREAM`), which a radio of a given speed empties.
+@MainActor
+private final class RadioRig {
+    private let clock = EngineClock()
+    private let engine: StreamEngine
+    private let fd: Int32
+    private let peer: Int32
+    private var ticks = 0
+    private var allowance = 0.0
+
+    init(quality: LDACQuality) throws {
+        var sv: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 else { throw POSIXError(.EIO) }
+        fd = sv[0]
+        peer = sv[1]
+        _ = fcntl(peer, F_SETFL, O_NONBLOCK)
+        let clock = clock
+        engine = StreamEngine(encoder: try LDACEncoder(sampleRate: .hz48000, quality: quality), quality: quality,
+                              sampleRate: 48000, now: { clock.t })
+        engine.start(fd: fd, timers: false)
+        engine.quality.setMode(.auto)
+    }
+
+    deinit {
+        close(fd)
+        close(peer)
+    }
+
+    var stats: StreamStats { engine.snapshot(at: clock.t) }
+
+    /// 4 ms at a time: the source delivers, the radio takes what `kbps` allows, the engine sends; every 25th tick
+    /// also samples the link. The qualities played, in order.
+    @discardableResult
+    func run(_ seconds: Double, kbps: Double) -> [LDACQuality] {
+        var played: [LDACQuality] = []
+        for _ in 0..<Int((seconds * 250).rounded()) {
+            clock.t += 0.004
+            [Float](repeating: 0, count: 192 * 2).withUnsafeBufferPointer { engine.input.write($0) }
+            allowance += kbps * 4 / 8
+            var taken = [UInt8](repeating: 0, count: Int(allowance))
+            let n = taken.isEmpty ? 0 : read(peer, &taken, taken.count)
+            allowance = n == taken.count ? allowance - Double(n) : 0   // air time cannot be saved up
+            engine.pump()
+            ticks += 1
+            if ticks % 25 == 0 { engine.checkLink() }
+            if played.last != engine.quality.current { played.append(engine.quality.current) }
+        }
+        return played
+    }
+}
+
 private final class OneFrameCodec: AudioCodec, @unchecked Sendable {
     let kind = CodecKind.ldac
     let samplesPerFrame = 128

@@ -475,6 +475,8 @@ final class StreamEngine: @unchecked Sendable {
     private var packets = 0
     private var writeErrors = 0
     private var backpressureTicks = 0
+    /// The furthest `behind` a refused write has seen since the last link sample.
+    private var furthestBehind = 0.0
     private var loggedWriteError = false
     private var loggedEncodeError = false
     private var discardedFrames = 0
@@ -616,14 +618,19 @@ final class StreamEngine: @unchecked Sendable {
         guard isRunning, !paused, pacerStarted else { return }
         lastBacklog = socketBacklog(of: fd)
         quality.judge(LinkSample(backlogBytes: lastBacklog, backpressureTicks: backpressureTicks,
-                                 dropEvents: dropEvents, overduePackets: overduePackets, sinkDelayMs: sinkDelayMs,
-                                 at: now()))
+                                 dropEvents: dropEvents, overduePackets: overduePackets,
+                                 furthestBehind: max(furthestBehind, behind), sinkDelayMs: sinkDelayMs, at: now()))
+        furthestBehind = 0
+    }
+
+    /// How far the sender is behind the pacing clock now, in seconds (0 before the first send).
+    private var behind: Double {
+        pacerStarted ? pacer.overdueSeconds(framesAlreadySent: framesSent - framesAtPacerStart) : 0
     }
 
     /// Packets queued here that the pacer wanted out more than `overdueGrace` ago (0 before the first send).
     var overduePackets: Int {
-        guard pacerStarted else { return 0 }
-        let late = pacer.overdueSeconds(framesAlreadySent: framesSent - framesAtPacerStart) - Self.overdueGrace
+        let late = behind - Self.overdueGrace
         guard late > 0 else { return 0 }
         let secondsPerFrame = Double(encoder.samplesPerFrame) / Double(sampleRate)
         var count = 0, ahead = 0.0
@@ -726,7 +733,8 @@ final class StreamEngine: @unchecked Sendable {
                 pacer.start()
                 pacerStarted = true
                 framesAtPacerStart = framesSent
-                quality.sendingStarts(preroll: Self.prerollSeconds)
+                furthestBehind = 0
+                quality.sendingStarts(preroll: Self.prerollSeconds, burst: Self.leadSeconds)
             }
             let drops = pacer.dropEvents
             let due = pacer.shouldSend(framesAlreadySent: framesSent - framesAtPacerStart)
@@ -744,6 +752,7 @@ final class StreamEngine: @unchecked Sendable {
             let err = written < 0 ? errno : 0
             if written < 0 && (err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS) {
                 backpressureTicks += 1   // transport full: keep the packet for the next tick
+                furthestBehind = max(furthestBehind, behind)
                 return
             }
             if written == next.rtp.count {

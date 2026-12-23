@@ -37,19 +37,29 @@ final class StreamQualityTests: XCTestCase {
         XCTAssertEqual(rig.run(0.3), [.hq, .sq], "neither ABR's history nor the warm-up starts over")
     }
 
+    /// The XM3's log of 2026-12-23: 13 writes refused at 990 kbps, 14 more in the next sample, then a clean link.
+    func testOneStallIsNotCountedAgainInABRsAverage() throws {
+        let rig = try QualityRig.auto()
+        rig.block(ticks: 13, behind: 0.019)
+        XCTAssertEqual(rig.quality.current, .q0)
+        rig.block(ticks: 14, behind: 0.056)
+        XCTAssertEqual(rig.run(12), [.q0, .sq], "straight back up, not down once more after 0.5 s")
+    }
+
     // MARK: - Warm-up
 
     func testNothingIsDecidedUntilASecondAfterThePreroll() throws {
         let rig = try QualityRig(LDACEncoder(sampleRate: .hz48000, quality: .hq))
         rig.startAuto(preroll: 0.5)
         rig.overduePackets = 6   // critical from the first sample on: the pre-roll goes out as a burst
+        rig.furthestBehind = 0.2   // and most of it is still here when the second is over
         XCTAssertEqual(rig.run(1.4), [.hq])
         XCTAssertNotEqual(rig.run(0.2).last, .hq, "0.5 s + 1 s: from now on it counts")
     }
 
     func testAutoSwitchedOnMidStreamWaitsASecond() throws {
         let rig = try QualityRig(LDACEncoder(sampleRate: .hz48000, quality: .hq))
-        rig.quality.sendingStarts(preroll: 0.5)
+        rig.quality.sendingStarts(preroll: 0.5, burst: 0.25)
         rig.run(30)
         rig.quality.setMode(.auto)
         rig.overduePackets = 6
@@ -72,6 +82,84 @@ final class StreamQualityTests: XCTestCase {
         rig.run(0.5)
         rig.drop()
         XCTAssertEqual(rig.quality.current, .q0)
+    }
+
+    // The times below are from a WH-1000XM3 (2026-12-23) at 990 kbps.
+
+    func testABurstStillGoingOutAfterTheWarmUpIsNotACollapse() throws {
+        let rig = try QualityRig(LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.startAuto(preroll: 0.5)
+        rig.run(0.4)
+        XCTAssertEqual(rig.sendBurst(over: 2, left: 0.042), [.hq])
+        rig.block(ticks: 25, behind: 0.042, overduePackets: 5)   // the sample that was once a collapse
+        XCTAssertEqual(rig.quality.current, .hq)
+        rig.block(ticks: 25, behind: 0.03, overduePackets: 3)
+        rig.block(ticks: 10, behind: 0.02)
+        XCTAssertEqual(rig.run(5), [.hq], "nor does it count afterwards, in ABR's average")
+    }
+
+    func testABurstThatHardlyMovesCountsAfterTheWarmUp() throws {
+        let rig = try QualityRig(LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.startAuto(preroll: 0.5)
+        rig.run(0.4)
+        XCTAssertEqual(rig.sendBurst(over: 1, left: 0.2), [.hq])
+        rig.block(ticks: 25, behind: 0.2, overduePackets: 37)
+        XCTAssertEqual(rig.quality.current, .q0, "this link is too slow: no more waiting")
+    }
+
+    func testABurstThatGetsStuckCounts() throws {
+        let rig = try QualityRig(LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.startAuto(preroll: 0.5)
+        rig.run(0.4)
+        XCTAssertEqual(rig.sendBurst(over: 1, left: 0.11), [.hq])
+        for _ in 0..<13 { rig.block(ticks: 25, behind: 0.11, overduePackets: 18) }   // more than half out, then stuck
+        XCTAssertEqual(rig.quality.current, .hq, "2.2 s after the pre-roll: still in time to be out after 4 s")
+        rig.block(ticks: 25, behind: 0.11, overduePackets: 18)
+        XCTAssertEqual(rig.quality.current, .q0, "no longer")
+    }
+
+    func testAStallAfterTheBurstIsOutCounts() throws {
+        let rig = try QualityRig(LDACEncoder(sampleRate: .hz48000, quality: .hq))
+        rig.startAuto(preroll: 0.5)
+        rig.run(0.4)
+        XCTAssertEqual(rig.sendBurst(over: 1.2), [.hq])
+        rig.run(0.1)   // nothing waits any more, and nothing is refused
+        rig.stall()   // 1.3 s after the pre-roll, when a burst could still be going out
+        XCTAssertEqual(rig.quality.current, .q0)
+    }
+
+    // MARK: - Short blocks
+
+    func testAShortBlockBelow990IsNotACollapse() throws {
+        for (ticks, behind, waiting) in [(3, 0.012, 0), (14, 0.056, 0), (14, 0.056, 5)] {
+            for quality in [LDACQuality.sq, .q0, .q1] {
+                let rig = try QualityRig.auto(at: quality)
+                rig.block(ticks: ticks, behind: behind, overduePackets: waiting)
+                XCTAssertEqual(rig.quality.current, quality, "\(ticks) ticks, \(waiting) packets waiting")
+                XCTAssertEqual(rig.run(120).last, .hq, "nor is there a ceiling")
+            }
+        }
+    }
+
+    func testABlockThatGoesOnIsACollapse() throws {
+        let rig = try QualityRig.auto(at: .sq)
+        rig.block(ticks: 14, behind: 0.056, overduePackets: 5)
+        XCTAssertEqual(rig.quality.current, .sq, "it may still turn out short")
+        rig.block(ticks: 25, behind: 0.156, overduePackets: 18)
+        XCTAssertEqual(rig.quality.current, .q1)
+    }
+
+    func testABlockThatIsOverWhenTheSampleIsTakenCountsByItsLength() throws {
+        let rig = try QualityRig.auto(at: .sq)
+        rig.block(ticks: 22, behind: 0.088)
+        XCTAssertEqual(rig.quality.current, .q1)
+    }
+
+    /// 990 kbps can turn to garbage with an empty queue (see `StreamQuality`): a short block is all the warning.
+    func testAShortBlockAt990IsACollapse() throws {
+        let rig = try QualityRig.auto()
+        rig.block(ticks: 3, behind: 0.012)
+        XCTAssertEqual(rig.quality.current, .sq)
     }
 
     // MARK: - Ceiling
@@ -214,7 +302,7 @@ final class StreamQualityTests: XCTestCase {
         rig.quality.use(new, renegotiated: true)
         XCTAssertEqual(new.quality, .q0)
         XCTAssertTrue(rig.quality.isAuto)
-        rig.quality.sendingStarts(preroll: 0.5)
+        rig.quality.sendingStarts(preroll: 0.5, burst: 0.25)
         rig.run(2)
         rig.stall()
         XCTAssertEqual(new.quality, .q1, "Auto drives the new encoder")
@@ -267,7 +355,7 @@ final class StreamQualityTests: XCTestCase {
         rig.run(10)
         XCTAssertEqual(rig.quality.current, .sq)
         rig.quality.use(try LDACEncoder(sampleRate: .hz96000, quality: .hq), renegotiated: true)
-        rig.quality.sendingStarts(preroll: 0.5)
+        rig.quality.sendingStarts(preroll: 0.5, burst: 0.25)
         XCTAssertEqual(rig.run(10), [.sq])
         try rig.switchToAptXHDAndBack()
         XCTAssertEqual(rig.quality.current, .hq)
@@ -281,7 +369,7 @@ final class StreamQualityTests: XCTestCase {
             rig.sinkDelayMs = 150
             rig.run(1)
             rig.quality.use(try LDACEncoder(sampleRate: .hz48000, quality: .hq), renegotiated: renegotiated)
-            rig.quality.sendingStarts(preroll: 0.5)
+            rig.quality.sendingStarts(preroll: 0.5, burst: 0.25)
             rig.sinkDelayMs = 160
             rig.run(2)
             rig.sinkDelayMs = 175   // a rise of 20 ms over the lowest counts: 25 over the old one, 15 over the new
@@ -316,6 +404,7 @@ private final class QualityRig {
     let quality: StreamQuality
     /// What the link shows from the next sample on: the first as it is, the others counted or last reported.
     var overduePackets = 0
+    var furthestBehind = 0.0
     var backpressureTicks = 0
     var dropEvents = 0
     var sinkDelayMs = 0
@@ -342,7 +431,7 @@ private final class QualityRig {
 
     func startAuto(preroll: Double = 0.5) {
         quality.setMode(.auto)
-        quality.sendingStarts(preroll: preroll)
+        quality.sendingStarts(preroll: preroll, burst: 0.25)
     }
 
     /// The clock runs on without a sample.
@@ -355,7 +444,8 @@ private final class QualityRig {
         for _ in 0..<Int((seconds * 10).rounded()) {
             clock.tenths += 1
             quality.judge(LinkSample(backpressureTicks: backpressureTicks, dropEvents: dropEvents,
-                                     overduePackets: overduePackets, sinkDelayMs: sinkDelayMs, at: clock.now))
+                                     overduePackets: overduePackets, furthestBehind: furthestBehind,
+                                     sinkDelayMs: sinkDelayMs, at: clock.now))
             if played.last != quality.current { played.append(quality.current) }
         }
         return played
@@ -364,14 +454,37 @@ private final class QualityRig {
     @discardableResult
     func run(until t: Double) -> [LDACQuality] { run(t - clock.now) }
 
-    /// The queue is critically deep for `samples`, then empty; the time of the first one.
+    /// The queue is critically deep for `samples`, the sender 100 ms behind, then empty; the time of the first one.
     @discardableResult
     func stall(samples: Int = 1) -> Double {
-        let before = overduePackets
-        overduePackets = 6
+        let before = (overduePackets, furthestBehind)
+        (overduePackets, furthestBehind) = (6, 0.1)
         run(Double(samples) / 10)
-        overduePackets = before
+        (overduePackets, furthestBehind) = before
         return clock.now - Double(samples - 1) / 10
+    }
+
+    /// One sample in which the transport refused `ticks` more writes, which put the sender `behind` seconds late;
+    /// `overduePackets` are still waiting when it is taken.
+    func block(ticks: Int, behind: Double, overduePackets waiting: Int = 0) {
+        let before = (overduePackets, furthestBehind)
+        backpressureTicks += ticks
+        (overduePackets, furthestBehind) = (waiting, behind)
+        run(0.1)
+        (overduePackets, furthestBehind) = before
+    }
+
+    /// `seconds` from the end of the pre-roll, which the next sample is due at: every write is refused while the
+    /// burst goes out, and how far the sender is behind goes evenly from the whole burst (0.25 s) to `left`.
+    func sendBurst(over seconds: Double, left: Double = 0) -> [LDACQuality] {
+        var played: [LDACQuality] = []
+        let samples = Int((seconds * 10).rounded())
+        for i in 1...samples {
+            let behind = 0.25 + (left - 0.25) * Double(i) / Double(samples)
+            block(ticks: 25, behind: behind, overduePackets: Int(max(0, behind - 0.01) / 0.00533))
+            if played.last != quality.current { played.append(quality.current) }
+        }
+        return played
     }
 
     /// The pacer drops its backlog; the time of the sample that shows it.
@@ -394,6 +507,6 @@ private final class QualityRig {
     func switchToAptXHDAndBack() throws {
         quality.use(try AptXHDEncoder(sampleRate: .hz48000), renegotiated: true)
         quality.use(try LDACEncoder(sampleRate: .hz48000, quality: .hq), renegotiated: true)
-        quality.sendingStarts(preroll: 0.5)
+        quality.sendingStarts(preroll: 0.5, burst: 0.25)
     }
 }
