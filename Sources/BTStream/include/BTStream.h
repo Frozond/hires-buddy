@@ -120,6 +120,7 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
 /// Opens a PSM on an already-connected device through CBClassicPeer (see HBPrivateAPI.h). Completion on the main queue.
 /// Only one open may be pending per device at a time: the peer has a single connect callback, and a second
 /// call overwrites the first one's completion. The channel keeps the peer alive until `close`.
+/// Waits up to 2 s for this process's Bluetooth session to be powered on; code -4 when it never is.
 + (void)openPSM:(uint16_t)psm onDevice:(IOBluetoothDevice *)dev completion:(void (^)(HBL2CAPChannel * _Nullable ch, NSInteger code))completion;
 /// Whether the private pieces `openPSM:` relies on exist on this macOS: -[IOBluetoothDevice classicPeer], the peer's
 /// setConnectL2CAPCallback: and openL2CAPChannel: (checked on `dev`'s peer when it has one, else on CBClassicPeer),

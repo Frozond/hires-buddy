@@ -5,6 +5,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+static const int64_t kReadyPollInterval = 5 * NSEC_PER_MSEC;
+static const NSTimeInterval kReadyTimeout = 2.0;   // below HBAVDTPSession's signalingOpenTimeout, so no open outlives its attempt
+
 @interface HBL2CAPChannel () <NSStreamDelegate>
 @end
 
@@ -21,6 +24,25 @@
     HBClassicPeerShim *peer = (HBClassicPeerShim *)[dev classicPeer];
     if (!peer) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, -1); });
+        return;
+    }
+    [self openPSM:psm onPeer:peer deadline:[NSDate dateWithTimeIntervalSinceNow:kReadyTimeout] completion:completion];
+}
+
+/// CoreBluetooth drops an open made before the peer's manager is powered on: it logs "API MISUSE" and never calls
+/// back. A process that has just started gets there a few ms after `pairedDevices` returns, so wait for it.
++ (void)openPSM:(uint16_t)psm onPeer:(HBClassicPeerShim *)peer deadline:(NSDate *)deadline
+     completion:(void (^)(HBL2CAPChannel *, NSInteger))completion {
+    if ([peer respondsToSelector:@selector(manager)] && peer.manager.state != CBManagerStatePoweredOn) {
+        if (deadline.timeIntervalSinceNow <= 0) {
+            NSLog(@"[psm 0x%02x] Bluetooth not ready after %.0f s (manager state %ld)", psm, kReadyTimeout,
+                  (long)peer.manager.state);
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, -4); });
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kReadyPollInterval), dispatch_get_main_queue(), ^{
+            [self openPSM:psm onPeer:peer deadline:deadline completion:completion];
+        });
         return;
     }
     // Held until the callback fires, then handed to the channel, which keeps it for its lifetime.

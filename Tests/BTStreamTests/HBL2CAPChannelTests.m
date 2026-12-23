@@ -1,4 +1,5 @@
 #import <XCTest/XCTest.h>
+#import <CoreBluetooth/CoreBluetooth.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -20,6 +21,41 @@
     self.dataExpectation = nil;
 }
 - (void)channelDidClose:(HBL2CAPChannel *)c { [self.closeExpectation fulfill]; self.closeExpectation = nil; }
+@end
+
+/// Stands in for CBClassicPeer's CBManager.
+@interface HBFakeManager : NSObject
+@property CBManagerState state;
+@end
+@implementation HBFakeManager
+@end
+
+/// Stands in for CBClassicPeer and for the IOBluetoothDevice it comes from. Like macOS, it drops an open made before
+/// the manager is powered on without a callback; any other open answers with `answer` and no channel.
+@interface HBFakePeer : NSObject
+@property(strong) HBFakeManager *manager;
+@property(copy) void (^connectL2CAPCallback)(CBL2CAPChannel *ch, long code);
+@property(strong) NSMutableArray<NSNumber *> *opened;
+@property long answer;
+@end
+
+@implementation HBFakePeer
+- (instancetype)initWithState:(CBManagerState)state {
+    if ((self = [super init])) {
+        _manager = [HBFakeManager new];
+        _manager.state = state;
+        _opened = [NSMutableArray array];
+        _answer = 42;
+    }
+    return self;
+}
+- (id)classicPeer { return self; }
+- (id)openL2CAPChannel:(unsigned long)psm {
+    if (self.manager.state != CBManagerStatePoweredOn) return @(psm);
+    [self.opened addObject:@(psm)];
+    self.connectL2CAPCallback(nil, self.answer);
+    return @(psm);
+}
 @end
 
 @interface BTStreamTests_HBL2CAPChannelTests : XCTestCase
@@ -86,6 +122,42 @@
     close(_peer); _peer = -1;
     // Without SO_NOSIGPIPE this write raises SIGPIPE and kills the test process.
     XCTAssertFalse([_channel write:[NSData dataWithBytes:"x" length:1]]);
+}
+
+#pragma mark - Opening
+
+/// The code `openPSM:` completes with on `peer`, or NSNotFound when it does not within 5 s.
+- (NSInteger)codeFromOpening:(HBFakePeer *)peer {
+    XCTestExpectation *done = [self expectationWithDescription:@"open completed"];
+    __block NSInteger result = NSNotFound;
+    [HBL2CAPChannel openPSM:0x19 onDevice:(IOBluetoothDevice *)peer completion:^(HBL2CAPChannel *ch, NSInteger code) {
+        result = code;
+        [done fulfill];
+    }];
+    [self waitForExpectations:@[ done ] timeout:5];
+    return result;
+}
+
+- (void)testOpenWaitsForAManagerThatPowersOnLate {
+    HBFakePeer *peer = [[HBFakePeer alloc] initWithState:CBManagerStateUnknown];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        peer.manager.state = CBManagerStatePoweredOn;
+    });
+    XCTAssertEqual([self codeFromOpening:peer], 42);
+    XCTAssertEqualObjects(peer.opened, @[ @0x19 ]);
+}
+
+- (void)testOpenFailsWhenTheManagerNeverPowersOn {
+    HBFakePeer *peer = [[HBFakePeer alloc] initWithState:CBManagerStateUnknown];
+    XCTAssertEqual([self codeFromOpening:peer], -4);
+    XCTAssertEqualObjects(peer.opened, @[]);
+}
+
+- (void)testOpenIsImmediateWhenTheManagerIsPoweredOn {
+    // A takeover has to ask for its channel before the headphones' link drops: no detour through the run loop.
+    HBFakePeer *peer = [[HBFakePeer alloc] initWithState:CBManagerStatePoweredOn];
+    [HBL2CAPChannel openPSM:0x19 onDevice:(IOBluetoothDevice *)peer completion:^(HBL2CAPChannel *ch, NSInteger code) {}];
+    XCTAssertEqualObjects(peer.opened, @[ @0x19 ]);
 }
 
 @end
