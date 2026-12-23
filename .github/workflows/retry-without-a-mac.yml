@@ -1,0 +1,49 @@
+name: Retry without a Mac
+
+# GitHub is short of Apple silicon Macs. A job that gets none in 15 minutes ends as cancelled, without a single step, and
+# the run as failed (actions/runner-images#15291). This starts such a job again until it gets one. A test that fails is
+# not retried. GitHub reads this file from main only.
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+
+permissions:
+  actions: write   # to start a job again; nothing from the tested branch is checked out or run here
+
+jobs:
+  retry:
+    # The later attempts are the ones this job starts, and it waits for them itself.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Start the job again until it gets a Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          for try in $(seq 20); do   # about 5 hours
+            # Someone who cancels a run wants it to stop: that ends as cancelled, not as failed.
+            result=$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq .conclusion)
+            [ "$result" = failure ] || { echo "The run ended as $result."; exit 0; }
+            job=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs" \
+              --jq '[.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0)][0].id // empty')
+            [ -n "$job" ] || { echo "Every job got a machine: the failure is real."; exit 0; }
+            # Tests run once per branch, so starting an old run again would cancel a newer one.
+            newest=$(gh api -X GET "repos/$GH_REPO/actions/workflows/$WORKFLOW/runs" \
+              -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')
+            [ "$newest" = "$RUN" ] || { echo "Run $newest is newer."; exit 0; }
+
+            echo "Try $try: job $job got no Mac."
+            attempt=$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq .run_attempt)
+            gh run rerun "$RUN" --job "$job"
+            # GitHub can take a while to show the new attempt: until then the run still looks completed.
+            until [ "$(gh api "repos/$GH_REPO/actions/runs/$RUN" \
+              --jq ".run_attempt > $attempt and .status == \"completed\"")" = true ]; do sleep 60; done
+          done
+          echo "::warning::Still no Mac after 20 tries."

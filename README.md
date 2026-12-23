@@ -30,6 +30,7 @@ the new one; it builds the driver too when this Mac has none installed.
 The driver can be installed from the app ("Install Driver…", asks for the administrator
 password) or by hand: `sudo driver/install.sh` (root cannot read `~/Downloads`/`~/Desktop`/`~/Documents`
 — if the checkout is there, copy `driver/install.sh` and `driver/build/` to `/tmp` first).
+Either way the new driver is checked first, and the old one stays if anything goes wrong.
 `driver/uninstall.sh` removes it.
 
 First launch asks for Bluetooth access; the first switch-on asks for Microphone access — the app
