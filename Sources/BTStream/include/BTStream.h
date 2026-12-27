@@ -135,7 +135,8 @@ typedef NS_ENUM(uint8_t, HBAVDTPSignal) {
 /// 0 when unknown (bare fd).
 @property(readonly) uint16_t outgoingMTU;
 @property(readonly, copy) NSString *name;
-/// One write() = one SDU; NO on a short write or error (logged with errno). Never raises SIGPIPE.
+/// One write() = one SDU as long as bluetoothd has taken the last one (see TransportWriter); NO on a short write or
+/// error (logged with errno). Never raises SIGPIPE.
 - (BOOL)write:(NSData *)data;
 - (void)close;
 @end

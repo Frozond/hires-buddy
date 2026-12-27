@@ -757,7 +757,7 @@ final class StreamerTests: XCTestCase {
         var actualBuf: Int32 = 0
         var len = socklen_t(MemoryLayout<Int32>.size)
         XCTAssertEqual(getsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &actualBuf, &len), 0)
-        XCTAssertEqual(Int(actualBuf), StreamEngine.unixTransportSendBufferBytes)
+        XCTAssertEqual(Int(actualBuf), TransportWriter.capacity)
 
         // Feed 0.6 s of audio (preroll + lead); peer never reads (radio stall). A 32 KB buffer would swallow all
         // ~15 packets silently, whereas the capped buffer must surface backpressure with zero short writes.
@@ -770,6 +770,77 @@ final class StreamerTests: XCTestCase {
         let s = engine.snapshot(at: clock.t)
         XCTAssertGreaterThan(s.backpressureTicks, 0, "stalled peer must surface EAGAIN quickly")
         XCTAssertEqual(s.writeErrors, 0, "capped AF_UNIX stream socket must not produce short writes")
+    }
+
+    /// 2026-12-27: a Bluetooth mouse left the WF-1000XM5 some 440 kbps. At 660 the packets that had to wait in the
+    /// socket reached them cut in the wrong places, and they went all but silent.
+    func testPacketsReachTheRadioWholeWhenItFallsBehind() throws {
+        let rig = try RadioRig(quality: .sq, auto: false)
+        rig.run(10, kbps: 440)
+        XCTAssertGreaterThan(rig.stats.dropEvents, 0, "the radio did fall behind")
+        assertWholePacketsInOrder(rig.pieces)
+    }
+
+    /// On a busy link bluetoothd takes two packets at once, then none for a while. Waiting for the next 4 ms send tick
+    /// with the second one left it idle a quarter of the time (WF-1000XM5 at 990 kbps, 2026-12-27).
+    func testTheNextPacketFollowsAsSoonAsTheLastIsTaken() throws {
+        let h = try Harness(radioBusy: 0.012)   // at most 167 packets/s; 990 kbps needs 188, so some always wait
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq)
+        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
+        spin(1.5)
+        streamer.stop()
+        assertWholePacketsInOrder(h.reader.finish())
+        let waits = h.reader.waitsForSecond.dropFirst(5).prefix(40).sorted()
+        guard waits.count == 40 else { return XCTFail("\(waits.count) waits") }
+        XCTAssertLessThan(waits[30] * 1000, 1.5, "ms; with send ticks alone they spread evenly from 0 to 4 ms")
+    }
+
+    func testABusyStreamGoesOnWholeAfterThePauseOfARealSession() throws {
+        let h = try Harness(radioBusy: 0.012)
+        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq)
+        try streamer.start(source: SineSource(rate: 48000, seconds: 3, preroll: 0.3))
+        spin(1)
+        h.session.move(to: .suspended)
+        let before = h.reader.count
+        h.session.move(to: .streaming)
+        spin(1.2)
+        streamer.stop()
+        assertWholePacketsInOrder(h.reader.finish())
+        XCTAssertGreaterThan(h.reader.count, before + 50, "it went on")
+    }
+
+    /// bluetoothd learns that the stream is over from the socket closing, so the watch must not keep it open.
+    func testTheSocketClosesOnceTheWatchIsGone() throws {
+        for armed in [false, true] {
+            var sv: [Int32] = [-1, -1]
+            XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+            defer { close(sv[1]) }
+            var writer = TransportWriter()
+            writer.use(sv[0])
+            XCTAssertEqual(writer.send([1], frames: 1), .taken)   // not empty: an armed watch has to wait
+            var watch = TransportWatch(fd: sv[0], queue: DispatchQueue(label: "watch")) {}
+            XCTAssertNotNil(watch)
+            if armed { watch?.arm() }
+            watch = nil
+            close(sv[0])
+            var timeout = timeval(tv_sec: 1, tv_usec: 0)
+            setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            var byte: UInt8 = 0
+            XCTAssertEqual(read(sv[1], &byte, 1), 1)
+            XCTAssertEqual(read(sv[1], &byte, 1), 0, "closed; armed: \(armed)")
+        }
+    }
+
+    /// The headphones pause the stream while packets are waiting, and it goes on through the same socket.
+    func testPacketsReachTheRadioWholeAfterAPause() throws {
+        let rig = try RadioRig(quality: .sq, auto: false)
+        rig.run(2, kbps: 440)
+        rig.engine.setPaused(true)
+        let before = rig.pieces.count
+        rig.engine.resume(fd: rig.fd)
+        rig.run(4, kbps: 440)
+        XCTAssertGreaterThan(rig.pieces.count, before + 100, "it went on")
+        assertWholePacketsInOrder(rig.pieces)
     }
 
     func testAShortBlockAt660LeavesAutoAlone() throws {
@@ -957,6 +1028,26 @@ final class StreamerTests: XCTestCase {
         assertTimestampsFollowFrames(packets)
     }
 
+    private func assertWholePacketsInOrder(_ pieces: [[UInt8]], file: StaticString = #filePath, line: UInt = #line) {
+        let torn = pieces.filter { !isOneLDACPacket($0) }.count
+        XCTAssertGreaterThan(pieces.count, 100, file: file, line: line)
+        XCTAssertEqual(torn, 0, "cut in the wrong places, of \(pieces.count)", file: file, line: line)
+        guard torn == 0 else { return }
+        let seqs = pieces.map { UInt16($0[2]) << 8 | UInt16($0[3]) }
+        XCTAssertEqual(seqs, (0..<seqs.count).map { UInt16($0) }, "in order, none missing", file: file, line: line)
+    }
+
+    /// One RTP packet, no more and no less: its header, the frame count and exactly that many LDAC frames.
+    private func isOneLDACPacket(_ p: [UInt8]) -> Bool {
+        guard p.count > 13, p[0] == 0x80, p[1] == 0x60 else { return false }
+        var offset = 13, frames = 0
+        while offset + 3 <= p.count, p[offset] == 0xAA {
+            offset += 3 + (Int(p[offset + 1] & 0x07) << 6 | Int(p[offset + 2] >> 2)) + 1
+            frames += 1
+        }
+        return offset == p.count && frames == Int(p[12])
+    }
+
     private func peakSeenByEncoder(gain: Float) throws -> Float {
         let h = try Harness()
         let spy = SpyEncoder()
@@ -981,13 +1072,14 @@ private struct Harness {
     let session: FakeSession
     let reader: PacketReader
 
-    init(receiveBuffer: Int32 = 4 << 20, readerDelay: TimeInterval = 0) throws {
+    /// `radioBusy`: the transport is a byte stream as bluetoothd's, read as `PacketReader` says.
+    init(receiveBuffer: Int32 = 4 << 20, readerDelay: TimeInterval = 0, radioBusy: TimeInterval = 0) throws {
         var sv: [Int32] = [-1, -1]
-        guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &sv) == 0 else { throw POSIXError(.EIO) }
+        guard socketpair(AF_UNIX, radioBusy > 0 ? SOCK_STREAM : SOCK_DGRAM, 0, &sv) == 0 else { throw POSIXError(.EIO) }
         var size = receiveBuffer
         setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
         session = FakeSession(transportFD: sv[0])
-        reader = PacketReader(fd: sv[1], startDelay: readerDelay)
+        reader = PacketReader(fd: sv[1], startDelay: readerDelay, busyAfterTwo: radioBusy)
     }
 }
 
@@ -1098,12 +1190,16 @@ private final class PacketReader: @unchecked Sendable {
     private let lock = NSLock()
     private var packets: [[UInt8]] = []
     private var arrivedAt: [Date] = []
+    private var secondWaits: [TimeInterval] = []
+    private let busyAfterTwo: TimeInterval
     private var firstAt: Date?
     private var stopped = false
     private let done = DispatchSemaphore(value: 0)
 
-    init(fd: Int32, startDelay: TimeInterval = 0) {
+    /// `busyAfterTwo`: reads as bluetoothd does on a busy link: two packets at once, then none for this long.
+    init(fd: Int32, startDelay: TimeInterval = 0, busyAfterTwo: TimeInterval = 0) {
         self.fd = fd
+        self.busyAfterTwo = busyAfterTwo
         var timeout = timeval(tv_sec: 0, tv_usec: 50_000)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         Thread.detachNewThread { [self] in
@@ -1115,6 +1211,8 @@ private final class PacketReader: @unchecked Sendable {
     var count: Int { lock.withLock { packets.count } }
     var firstArrival: Date? { lock.withLock { firstAt } }
     var arrivals: [Date] { lock.withLock { arrivedAt } }
+    /// With `busyAfterTwo`: how long the reader waited for the second packet of each two.
+    var waitsForSecond: [TimeInterval] { lock.withLock { secondWaits } }
 
     private func loop() {
         var buf = [UInt8](repeating: 0, count: 4096)
@@ -1125,6 +1223,10 @@ private final class PacketReader: @unchecked Sendable {
                     if firstAt == nil { firstAt = Date() }
                     packets.append(Array(buf[0..<n]))
                     arrivedAt.append(Date())
+                }
+                if busyAfterTwo > 0, count.isMultiple(of: 2) {
+                    lock.withLock { secondWaits.append(arrivedAt[arrivedAt.count - 1].timeIntervalSince(arrivedAt[arrivedAt.count - 2])) }
+                    Thread.sleep(forTimeInterval: busyAfterTwo)
                 }
             }
         }
@@ -1225,19 +1327,23 @@ private final class EngineRig {
     }
 }
 
-/// LDAC-shaped: one 128-sample frame per block, 100 bytes, behind a media payload header.
-/// Auto on a fake clock, like `EngineRig`, sending into the kind of socket bluetoothd hands over (`AF_UNIX`,
-/// `SOCK_STREAM`), which a radio of a given speed empties.
+/// Auto (or a manual pick) on a fake clock, like `EngineRig`, sending into the kind of socket bluetoothd hands over
+/// (`AF_UNIX`, `SOCK_STREAM`). As the real one does, this bluetoothd takes up to 895 bytes (the channel's MTU) at a
+/// time, whatever the writes were, and sends each piece as one Bluetooth packet, at the speed of the radio.
 @MainActor
 private final class RadioRig {
+    let engine: StreamEngine
+    /// What went out over the radio, one Bluetooth packet each.
+    private(set) var pieces: [[UInt8]] = []
+    private static let mtu = 895
+    let fd: Int32
     private let clock = EngineClock()
-    private let engine: StreamEngine
-    private let fd: Int32
     private let peer: Int32
     private var ticks = 0
-    private var allowance = 0.0
+    /// Bytes bluetoothd has taken and the radio has not sent yet.
+    private var held = 0.0
 
-    init(quality: LDACQuality) throws {
+    init(quality: LDACQuality, auto: Bool = true) throws {
         var sv: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 else { throw POSIXError(.EIO) }
         fd = sv[0]
@@ -1247,7 +1353,7 @@ private final class RadioRig {
         engine = StreamEngine(encoder: try LDACEncoder(sampleRate: .hz48000, quality: quality), quality: quality,
                               sampleRate: 48000, now: { clock.t })
         engine.start(fd: fd, timers: false)
-        engine.quality.setMode(.auto)
+        if auto { engine.quality.setMode(.auto) }
     }
 
     deinit {
@@ -1265,10 +1371,8 @@ private final class RadioRig {
         for _ in 0..<Int((seconds * 250).rounded()) {
             clock.t += 0.004
             [Float](repeating: 0, count: 192 * 2).withUnsafeBufferPointer { engine.input.write($0) }
-            allowance += kbps * 4 / 8
-            var taken = [UInt8](repeating: 0, count: Int(allowance))
-            let n = taken.isEmpty ? 0 : read(peer, &taken, taken.count)
-            allowance = n == taken.count ? allowance - Double(n) : 0   // air time cannot be saved up
+            held = max(0, held - kbps * 4 / 8)   // air time cannot be saved up
+            takePieces()
             engine.pump()
             ticks += 1
             if ticks % 25 == 0 { engine.checkLink() }
@@ -1276,7 +1380,20 @@ private final class RadioRig {
         }
         return played
     }
+
+    /// bluetoothd reads on while it holds less than one full piece for the radio.
+    private func takePieces() {
+        var piece = [UInt8](repeating: 0, count: Self.mtu)
+        while held < Double(Self.mtu) {
+            let n = read(peer, &piece, piece.count)
+            guard n > 0 else { return }
+            pieces.append(Array(piece[0..<n]))
+            held += Double(n)
+        }
+    }
 }
+
+/// LDAC-shaped: one 128-sample frame per block, 100 bytes, behind a media payload header.
 
 private final class OneFrameCodec: AudioCodec, @unchecked Sendable {
     let kind = CodecKind.ldac

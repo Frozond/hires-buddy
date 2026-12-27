@@ -168,7 +168,9 @@ LDAC_ADDR=00-11-22-33-44-55 LDAC_Q=sq ./play.sh "/path/to/track.flac"
   and has no connect callback set, so the `CBL2CAPChannel` is deallocated on arrival). The working
   path is the private CoreBluetooth API: `[[device classicPeer] setConnectL2CAPCallback:]` then
   `[peer openL2CAPChannel:0x19]`. The resulting `CBL2CAPChannel` exposes a `SOCK_STREAM` socket;
-  one `write()` per L2CAP SDU is what the sink expects.
+  one `write()` per L2CAP SDU is what the sink expects. That only holds while the socket is empty: `bluetoothd`
+  takes up to the MTU (895 bytes) at a time, so two waiting packets would go out cut in the wrong places.
+  `TransportWriter` therefore never leaves more than one in it.
 - **One channel per PSM per process.** `bluetoothd` refuses a second channel on the same PSM from the
   same XPC session, so the AVDTP transport channel is opened by a helper process and handed over
   with `SCM_RIGHTS`.
