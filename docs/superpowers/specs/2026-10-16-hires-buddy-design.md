@@ -56,7 +56,7 @@ When LDAC is on, an output device called "<Headphone name> (LDAC)" appears in th
 ### Key mechanisms (already proven in the prototype — don't reinvent)
 
 - Opening L2CAP on an already connected device: **only** through the private `CBClassicPeer`: `[[dev classicPeer] setConnectL2CAPCallback:^(CBL2CAPChannel *ch, long code)]` + `[peer openL2CAPChannel:0x19]`. On a connected device the public `IOBluetoothL2CAPChannel` opens the channel and immediately closes it (see the comments in `player/ldacplay.m`).
-- `CBL2CAPChannel` has `_socketFD` (SOCK_STREAM). Each `write()` = one L2CAP SDU; that is exactly how the headphones accept RTP packets.
+- `CBL2CAPChannel` has `_socketFD` (SOCK_STREAM). Each `write()` = one L2CAP SDU, which is exactly how the headphones accept RTP packets, but only while the socket is empty: `bluetoothd` takes up to the MTU at a time and would cut waiting packets in the wrong places (found 2026-12-27; `TransportWriter` keeps at most one in it).
 - Taking A2DP over from macOS: `closeConnection` on the device, then `openL2CAPChannel:` right away — bluetoothd brings the ACL up and sends our connect first, before its own A2DP. If the first attempt gives 704/454, retry every 2 s up to 8 times.
 - During the stream bluetoothd tries to bring up its own A2DP about every 10 s; the headphones refuse it, but the reply may land in our signaling channel — ignore it, don't break the stream.
 - Info.plist must contain `NSBluetoothAlwaysUsageDescription`.

@@ -6,7 +6,7 @@ HiRes Buddy adds its own output device to the Mac, takes whatever plays into it,
 
 1. The driver adds an output device called "HiRes Buddy". What plays into it comes back out on its input side.
 2. `AudioCapture` reads that input and hands the samples to `Streamer`.
-3. `Streamer` encodes them (`LDACEncoder` or `AptXHDEncoder`), wraps them with `RTPPacketizer` and sends them at the pace `StreamPacer` sets.
+3. `Streamer` encodes them (`LDACEncoder` or `AptXHDEncoder`), wraps them with `RTPPacketizer` and sends them at the pace `StreamPacer` sets. `TransportWriter` hands them to Bluetooth one at a time, so that each arrives whole, and `TransportWatch` says when the next can go.
 4. `HBAVDTPSession` takes the headphones over from macOS and agrees on the codec. The `hiresbuddy-transport` helper opens the channel the audio goes through.
 
 Every 100 ms `Streamer` takes a `LinkSample`. On Auto, `StreamQuality` judges it and moves the encoder to another quality when needed.
@@ -20,6 +20,7 @@ Every 100 ms `Streamer` takes a `LinkSample`. On Auto, `StreamQuality` judges it
 | The panel's look and text | `Sources/HiResBuddy/PanelView.swift` |
 | Switching on and off, errors, giving the headphones back | `Sources/HiResBuddyCore/SessionController.swift` |
 | Sending, buffering and the stats | `Sources/HiResBuddyCore/Streamer.swift` |
+| Handing packets to Bluetooth whole | `Sources/HiResBuddyCore/TransportWriter.swift` |
 | When Auto changes quality | `Sources/HiResBuddyCore/StreamQuality.swift`, fed by `Sources/HiResBuddyCore/ABRQueueDepth.swift` |
 | Codecs and the rates they allow | `Sources/HiResBuddyCore/AudioCodec.swift` |
 | Capturing the Mac's sound | `Sources/HiResBuddyCore/AudioCapture.swift` |

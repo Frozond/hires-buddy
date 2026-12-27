@@ -459,6 +459,10 @@ final class StreamEngine: @unchecked Sendable {
     private var dropEvents: Int { earlierDropEvents + pacer.dropEvents }
     private var packetizer = RTPPacketizer()
     private var fd: Int32 = -1
+    private var writer = TransportWriter()
+    /// Only while sending, with `refills`, into a byte stream.
+    private var watch: TransportWatch?
+    private var refills = false
     private var pending: [Float] = []
     private var scratch: [Float]
     private var queued: [(rtp: [UInt8], frames: Int, payload: Int)] = []
@@ -496,10 +500,6 @@ final class StreamEngine: @unchecked Sendable {
     /// Queued packets count as overdue (transport backlog, for ABR) once due for longer than this: more than two
     /// 4 ms send ticks, so timer jitter on a healthy link reads as an empty TX queue.
     private static let overdueGrace = 0.010
-    /// Send-buffer cap for `bluetoothd`'s `AF_UNIX` `SOCK_STREAM` L2CAP socket (~6 LDAC packets ≈ 48 ms at 660 kbps).
-    /// `SO_NWRITE` always reports 0 on Unix sockets, so leaving `bluetoothd`'s large buffer (~32–40 KB) uncapped hides
-    /// 120–300 ms radio stalls from ABR until the headphones' ~250 ms cushion starves.
-    static let unixTransportSendBufferBytes = 4096
 
     init(encoder: any AudioCodec, quality: LDACQuality, sampleRate: Int,
          now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }) {
@@ -558,23 +558,14 @@ final class StreamEngine: @unchecked Sendable {
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
         var one: Int32 = 1   // a dead transport must report EPIPE, not kill the process with SIGPIPE
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        // Cap only AF_UNIX SOCK_STREAM (CBL2CAPChannel's pipe), leaving TCP/dgram test sockets untouched.
-        var su = sockaddr_un()
-        var suLen = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let gotName = withUnsafeMutablePointer(to: &su) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &suLen) }
-        }
-        var sockType: Int32 = 0
-        var typeLen = socklen_t(MemoryLayout<Int32>.size)
-        if gotName == 0, su.sun_family == sa_family_t(AF_UNIX),
-           getsockopt(fd, SOL_SOCKET, SO_TYPE, &sockType, &typeLen) == 0, sockType == SOCK_STREAM {
-            var sndbuf = Int32(Self.unixTransportSendBufferBytes)
-            _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, socklen_t(MemoryLayout<Int32>.size))
-        }
+        writer.use(fd)
+        watch = nil   // it watches the old socket
     }
 
-    /// `timers: false` (tests): nothing runs by itself; the caller drives `pump()` and `checkLink()`.
-    func start(fd: Int32, timers: Bool = true) {
+    /// `timers: false` (tests): nothing runs by itself; the caller drives `pump()` and `checkLink()`. `refills: true`
+    /// with it: packets that wait are still passed on as the transport takes them, on `queue`.
+    func start(fd: Int32, timers: Bool = true, refills: Bool? = nil) {
+        self.refills = refills ?? timers
         prepare(fd)
         isRunning = true
         startTime = now()
@@ -594,6 +585,8 @@ final class StreamEngine: @unchecked Sendable {
         statsTimer = nil
         linkTimer = nil
         fd = -1
+        watch = nil
+        writer = TransportWriter()
         queued.removeAll()
         queuedFrames = 0
     }
@@ -603,7 +596,14 @@ final class StreamEngine: @unchecked Sendable {
     func setPaused(_ p: Bool) {
         guard p != paused else { return }
         paused = p
-        if !p {
+        if p {
+            watch = nil   // the session may close the transport while suspended
+            // Handed over but not in the socket yet: never sent either. The queue behind them goes too, at the latest
+            // when the stream resumes, so the sink sees the sequence continue.
+            let unsent = writer.discardWaiting()
+            packetizer.unsend(unsent.packets)
+            discard(pcmFrames: unsent.frames * encoder.samplesPerFrame)
+        } else {
             discardQueue()
             discard(pcmFrames: pending.count / 2)
             pending.removeAll(keepingCapacity: true)
@@ -724,10 +724,26 @@ final class StreamEngine: @unchecked Sendable {
         }
     }
 
+    /// Between two send ticks: passes on the next waiting packet as soon as the transport has taken the last one.
+    private func refillWhenEmpty() {
+        guard refills, isRunning, !paused, writer.isByteStream, writer.hasWaiting else { return }
+        if watch == nil {
+            watch = TransportWatch(fd: fd, queue: queue) { [weak self] in
+                guard let self, isRunning, !paused else { return }
+                // A dead transport stays "empty": then it is up to the next send tick to notice.
+                if case .failed = writer.flush() { return }
+                refillWhenEmpty()
+            }
+        }
+        watch?.arm()
+    }
+
     func pump() {
         guard isRunning else { return }
         drainInput()
         guard !paused, fd >= 0 else { return }
+        writer.flush()
+        defer { refillWhenEmpty() }
         while let next = queued.first {
             if !pacerStarted {
                 pacer.start()
@@ -748,18 +764,16 @@ final class StreamEngine: @unchecked Sendable {
                 return
             }
             guard due else { return }
-            let written = next.rtp.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
-            let err = written < 0 ? errno : 0
-            if written < 0 && (err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS) {
+            switch writer.send(next.rtp, frames: next.frames) {
+            case .full:
                 backpressureTicks += 1   // transport full: keep the packet for the next tick
                 furthestBehind = max(furthestBehind, behind)
                 return
-            }
-            if written == next.rtp.count {
+            case .taken:
                 packets += 1
                 windowBytes += next.payload
                 failingSince = nil
-            } else {
+            case .failed(let err, let written):
                 writeErrors += 1
                 if !loggedWriteError {
                     log.error("transport write \(written)/\(next.rtp.count) bytes, errno \(err)")
