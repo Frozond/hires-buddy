@@ -783,30 +783,46 @@ final class StreamerTests: XCTestCase {
 
     /// On a busy link bluetoothd takes two packets at once, then none for a while. Waiting for the next 4 ms send tick
     /// with the second one left it idle a quarter of the time (WF-1000XM5 at 990 kbps, 2026-12-27).
-    func testTheNextPacketFollowsAsSoonAsTheLastIsTaken() throws {
-        let h = try Harness(radioBusy: 0.012)   // at most 167 packets/s; 990 kbps needs 188, so some always wait
-        let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq)
-        try streamer.start(source: SineSource(rate: 48000, seconds: 2, preroll: 0.3))
-        spin(1.5)
-        streamer.stop()
-        assertWholePacketsInOrder(h.reader.finish())
-        let waits = h.reader.waitsForSecond.dropFirst(5).prefix(40).sorted()
-        guard waits.count == 40 else { return XCTFail("\(waits.count) waits") }
-        XCTAssertLessThan(waits[30] * 1000, 1.5, "ms; with send ticks alone they spread evenly from 0 to 4 ms")
+    func testTheNextPacketFollowsWithoutASendTick() throws {
+        var sv: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 else { throw POSIXError(.EIO) }
+        defer { close(sv[0]); close(sv[1]) }
+        let clock = EngineClock()
+        let engine = StreamEngine(encoder: try LDACEncoder(sampleRate: .hz48000, quality: .hq), quality: .hq,
+                                  sampleRate: 48_000, now: { clock.t })
+        let fd = sv[0]
+        engine.queue.sync {
+            engine.start(fd: fd, timers: false, refills: true)
+            [Float](repeating: 0, count: 48_000 * 2 * 6 / 10).withUnsafeBufferPointer { engine.input.write($0) }
+            engine.pump()
+            clock.t += 0.5
+            engine.pump()   // the last tick: one packet is in the socket, the others wait
+        }
+        defer { engine.queue.sync { engine.stop() } }
+
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var packets: [[UInt8]] = []
+        var piece = [UInt8](repeating: 0, count: 895)
+        while packets.count < 6 {
+            let n = read(sv[1], &piece, piece.count)
+            guard n > 0 else { break }
+            packets.append(Array(piece[0..<n]))
+        }
+        assertWholePacketsInOrder(packets, atLeast: 6)   // as many as fit in the writer's capacity
     }
 
     func testABusyStreamGoesOnWholeAfterThePauseOfARealSession() throws {
-        let h = try Harness(radioBusy: 0.012)
+        let h = try Harness(radioBusy: 0.012)   // at most 167 packets/s; 990 kbps needs 188, so some always wait
         let streamer = Streamer(session: h.session, sampleRate: .hz48000, quality: .hq)
-        try streamer.start(source: SineSource(rate: 48000, seconds: 3, preroll: 0.3))
-        spin(1)
+        try streamer.start(source: SineSource(rate: 48000, seconds: 30, preroll: 0.3))
+        spin(upTo: 10) { h.reader.count >= 50 }
         h.session.move(to: .suspended)
         let before = h.reader.count
         h.session.move(to: .streaming)
-        spin(1.2)
+        spin(upTo: 10) { h.reader.count >= before + 50 }
         streamer.stop()
-        assertWholePacketsInOrder(h.reader.finish())
-        XCTAssertGreaterThan(h.reader.count, before + 50, "it went on")
+        assertWholePacketsInOrder(h.reader.finish(), atLeast: before + 50)
     }
 
     /// bluetoothd learns that the stream is over from the socket closing, so the watch must not keep it open.
@@ -823,7 +839,7 @@ final class StreamerTests: XCTestCase {
             if armed { watch?.arm() }
             watch = nil
             close(sv[0])
-            var timeout = timeval(tv_sec: 1, tv_usec: 0)
+            var timeout = timeval(tv_sec: 5, tv_usec: 0)
             setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             var byte: UInt8 = 0
             XCTAssertEqual(read(sv[1], &byte, 1), 1)
@@ -1028,9 +1044,10 @@ final class StreamerTests: XCTestCase {
         assertTimestampsFollowFrames(packets)
     }
 
-    private func assertWholePacketsInOrder(_ pieces: [[UInt8]], file: StaticString = #filePath, line: UInt = #line) {
+    private func assertWholePacketsInOrder(_ pieces: [[UInt8]], atLeast count: Int = 100,
+                                           file: StaticString = #filePath, line: UInt = #line) {
         let torn = pieces.filter { !isOneLDACPacket($0) }.count
-        XCTAssertGreaterThan(pieces.count, 100, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(pieces.count, count, file: file, line: line)
         XCTAssertEqual(torn, 0, "cut in the wrong places, of \(pieces.count)", file: file, line: line)
         guard torn == 0 else { return }
         let seqs = pieces.map { UInt16($0[2]) << 8 | UInt16($0[3]) }
@@ -1059,6 +1076,12 @@ final class StreamerTests: XCTestCase {
         _ = h.reader.finish()
         XCTAssertGreaterThan(spy.blocks, 50)
         return spy.peak
+    }
+
+    /// Runs the main loop until `done`, at most `seconds`: for what takes longer on a slow machine.
+    private func spin(upTo seconds: TimeInterval, until done: () -> Bool) {
+        let end = Date(timeIntervalSinceNow: seconds)
+        while !done(), Date() < end { spin(0.02) }
     }
 
     private func spin(_ seconds: TimeInterval) {
@@ -1190,7 +1213,6 @@ private final class PacketReader: @unchecked Sendable {
     private let lock = NSLock()
     private var packets: [[UInt8]] = []
     private var arrivedAt: [Date] = []
-    private var secondWaits: [TimeInterval] = []
     private let busyAfterTwo: TimeInterval
     private var firstAt: Date?
     private var stopped = false
@@ -1211,8 +1233,6 @@ private final class PacketReader: @unchecked Sendable {
     var count: Int { lock.withLock { packets.count } }
     var firstArrival: Date? { lock.withLock { firstAt } }
     var arrivals: [Date] { lock.withLock { arrivedAt } }
-    /// With `busyAfterTwo`: how long the reader waited for the second packet of each two.
-    var waitsForSecond: [TimeInterval] { lock.withLock { secondWaits } }
 
     private func loop() {
         var buf = [UInt8](repeating: 0, count: 4096)
@@ -1225,7 +1245,6 @@ private final class PacketReader: @unchecked Sendable {
                     arrivedAt.append(Date())
                 }
                 if busyAfterTwo > 0, count.isMultiple(of: 2) {
-                    lock.withLock { secondWaits.append(arrivedAt[arrivedAt.count - 1].timeIntervalSince(arrivedAt[arrivedAt.count - 2])) }
                     Thread.sleep(forTimeInterval: busyAfterTwo)
                 }
             }

@@ -460,8 +460,9 @@ final class StreamEngine: @unchecked Sendable {
     private var packetizer = RTPPacketizer()
     private var fd: Int32 = -1
     private var writer = TransportWriter()
-    /// Only while sending (nil without timers, and for sockets that take every packet as one).
+    /// Only while sending, with `refills`, into a byte stream.
     private var watch: TransportWatch?
+    private var refills = false
     private var pending: [Float] = []
     private var scratch: [Float]
     private var queued: [(rtp: [UInt8], frames: Int, payload: Int)] = []
@@ -561,8 +562,10 @@ final class StreamEngine: @unchecked Sendable {
         watch = nil   // it watches the old socket
     }
 
-    /// `timers: false` (tests): nothing runs by itself; the caller drives `pump()` and `checkLink()`.
-    func start(fd: Int32, timers: Bool = true) {
+    /// `timers: false` (tests): nothing runs by itself; the caller drives `pump()` and `checkLink()`. `refills: true`
+    /// with it: packets that wait are still passed on as the transport takes them, on `queue`.
+    func start(fd: Int32, timers: Bool = true, refills: Bool? = nil) {
+        self.refills = refills ?? timers
         prepare(fd)
         isRunning = true
         startTime = now()
@@ -723,7 +726,7 @@ final class StreamEngine: @unchecked Sendable {
 
     /// Between two send ticks: passes on the next waiting packet as soon as the transport has taken the last one.
     private func refillWhenEmpty() {
-        guard isRunning, !paused, sendTimer != nil, writer.isByteStream, writer.hasWaiting else { return }
+        guard refills, isRunning, !paused, writer.isByteStream, writer.hasWaiting else { return }
         if watch == nil {
             watch = TransportWatch(fd: fd, queue: queue) { [weak self] in
                 guard let self, isRunning, !paused else { return }
